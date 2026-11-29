@@ -1366,6 +1366,100 @@
       }
       return false;
     }
+    // ── Tresorerie PRUDENTE (2026-11-30, demo demo_treso_prudente.html validee) ──
+    // Reglages (parametres.tresorerie_prudence) normalises : delai clients 30/45/60 j,
+    // pertes chantiers neufs oui/non, reserve imprevus en F par mois (0..20 MF).
+    function wlNormPrudence(o) {
+      o = o || {};
+      var d = parseInt(o.delai, 10);
+      if (d !== 30 && d !== 45 && d !== 60) d = 45;
+      var r = parseFloat(o.reserve);
+      if (isNaN(r) || r < 0) r = 1000000;
+      if (r > 20000000) r = 20000000;
+      return { delai: d, pertes: o.pertes !== false, reserve: Math.round(r) };
+    }
+    // Pertes des chantiers SANS historique (cadence objectif) : 30 % les 3 premiers
+    // jours d'un chantier pas encore demarre (installation), puis 12 % (intemperies,
+    // pannes) - meme regle que l'Avancement. Les metres manquants sont fores APRES
+    // le dernier jour prevu (lun-jeu, 88 % de la cadence de fin), seulement si la
+    // projection du chantier est COMPLETE (tout son metrage place avant l'horizon :
+    // sinon la suite n'est pas connue), et jamais apres finIso.
+    // prodNeufs = { id: { prix, debutFutur, complet, jours: { iso: metres } } }.
+    // Retour : ecarts par mois (index 0 = janvier de anneeN, 24 mois) + jours de
+    // debord = TOUS les jours calendaires du debordement (comme chantierActifTr :
+    // un CDD renouvele est paye 7 j / 7, pas seulement les jours fores).
+    function wlPertesNeufs(prodNeufs, anneeN, finIso) {
+      var dCA = [], dMet = [], debord = Object.create(null);
+      for (var i0 = 0; i0 < 24; i0++) { dCA.push(0); dMet.push(0); }
+      var idxMois = function(iso) { return (parseInt(iso.substring(0, 4), 10) - anneeN) * 12 + parseInt(iso.substring(5, 7), 10) - 1; };
+      Object.keys(prodNeufs || {}).forEach(function(k) {
+        var P = prodNeufs[k];
+        if (!P || !(P.prix > 0) || !P.jours) return;
+        var jours = Object.keys(P.jours).filter(function(iso) { return P.jours[iso] > 0; }).sort();
+        if (!jours.length) return;
+        var manque = 0;
+        jours.forEach(function(iso, i) {
+          var perte = P.jours[iso] * ((P.debutFutur && i < 3) ? 0.30 : 0.12);
+          manque += perte;
+          var ix = idxMois(iso);
+          if (ix >= 0 && ix < 24) { dMet[ix] -= perte; dCA[ix] -= perte * P.prix; }
+        });
+        if (!P.complet) return;
+        var cad = 0;
+        jours.slice(-10).forEach(function(iso) { if (P.jours[iso] > cad) cad = P.jours[iso]; });
+        cad = cad * 0.88;
+        if (!(cad > 0)) return;
+        var dj = new Date(jours[jours.length - 1] + "T12:00:00"), garde = 0, dernierDeb = null;
+        while (manque > 0.01 && garde < 900) {
+          dj.setDate(dj.getDate() + 1); garde++;
+          var dw = dj.getDay();
+          if (dw < 1 || dw > 4) continue;
+          var isoD = localISODate(dj);
+          if (isoD > finIso) break;
+          var v2 = Math.min(manque, cad);
+          manque -= v2;
+          var ix2 = idxMois(isoD);
+          if (ix2 >= 0 && ix2 < 24) { dMet[ix2] += v2; dCA[ix2] += v2 * P.prix; }
+          dernierDeb = isoD;
+        }
+        if (dernierDeb) {
+          var dCal = new Date(jours[jours.length - 1] + "T12:00:00"), garde2 = 0;
+          while (garde2 < 1300) {
+            dCal.setDate(dCal.getDate() + 1); garde2++;
+            var isoCal = localISODate(dCal);
+            if (isoCal > dernierDeb) break;
+            debord[isoCal] = true;
+          }
+        }
+      });
+      return { dCA: dCA, dMet: dMet, debord: debord };
+    }
+    // Serie PRUDENTE : mois <= cur (passes, en cours) = serie prevue telle quelle ;
+    // mois a venir : encaissement = p x travaux(M-1) + (1-p) x travaux(M-2) (la part
+    // 1-p glisse d'un mois ; les travaux d'avant le mois en cours sont deja
+    // encaisses), decaissement = decFn(k, metres payes, travaux du mois precedent)
+    // + reserve : les depenses suivent les TRAVAUX (fournisseurs a 30 j), jamais le
+    // retard des clients (sinon le plancher bancaire suivait l'encaissement decale).
+    // T/Met = travaux (F) et metres payes le mois suivant, de la courbe prevue ;
+    // dT/dMet = ecarts des pertes. p = 1 sans ecart ni reserve = courbe prevue.
+    function wlTresoPrudente(o) {
+      var serie = o.serie || [], out = [], solde = o.solde0 || 0;
+      var T = o.T || [], Met = o.Met || [], dT = o.dT || [], dMet = o.dMet || [];
+      var p = o.p == null ? 1 : o.p;
+      var tP = function(k) { return k >= 0 ? Math.max(0, (T[k] || 0) + (dT[k] || 0)) : 0; };
+      for (var k = 0; k < serie.length; k++) {
+        var sP = serie[k] || {};
+        var enc = sP.encaiss || 0, dec = sP.decaiss || 0, differe = false;
+        if (k > o.cur) {
+          enc = p * tP(k - 1) + (k - 2 >= o.cur ? (1 - p) * tP(k - 2) : 0);
+          dec = o.decFn(k, Math.max(0, (Met[k - 1] || 0) + (dMet[k - 1] || 0)), tP(k - 1)) + (o.reserve || 0);
+          differe = true;
+        }
+        solde += enc - dec;
+        out.push({ d: sP.d, encaiss: enc, decaiss: dec, net: enc - dec, solde: solde, source: sP.source, differe: differe });
+      }
+      return out;
+    }
     // ── Masse salariale x1,4 d'un MOIS (previsionnel de tresorerie, 2026-11-27) ──
     // Chaque jour du mois compte au prorata (salaire / jours du mois) pour chaque
     // salarie SOUS CONTRAT ce jour-la (contrat courant + historiques : entre deux
@@ -27290,6 +27384,63 @@
       // pilote par le Planning engins du Calendrier, chaine sur la fin de l'annee N)
       var _anneeTr = useState(0);
       var anneeTreso = _anneeTr[0]; var setAnneeTreso = _anneeTr[1];
+      // Courbe PRUDENTE de tresorerie (demo demo_treso_prudente.html validee
+      // 2026-11-30) : affichee par defaut (clic sur la legende = masquer), bulle de
+      // survol en DOM direct (pas de re-rendu de l'Accueil a chaque mois survole),
+      // reglages dans parametres.tresorerie_prudence (JSON, enregistre apres 0,9 s).
+      var _voirPruTr = useState(true);
+      var voirPrudentTr = _voirPruTr[0]; var setVoirPrudentTr = _voirPruTr[1];
+      var _prudTr = useState(wlNormPrudence(null));
+      var prudenceTr = _prudTr[0]; var setPrudenceTr = _prudTr[1];
+      var bulleTrRef = useRef(null);
+      var guideTrRef = useRef(null);
+      var prudenceIdRef = useRef(null);
+      var prudenceTimerRef = useRef(null);
+      var prudenceChaineRef = useRef(null);
+      var prudenceVerRef = useRef(0);        // version locale (+1 a chaque changement)
+      var prudenceVerSauveeRef = useRef(0);  // derniere version enregistree
+      useEffect(function() {
+        // Changement local pas encore enregistre : le rechargement (temps reel)
+        // des parametres ne doit pas le remplacer par l'ancienne valeur.
+        if (prudenceVerRef.current !== prudenceVerSauveeRef.current) return;
+        var pP = (ctx.parametres || []).find(function(x) { return x && x.categorie === "tresorerie_prudence"; });
+        if (!pP || !pP.valeur) return;
+        prudenceIdRef.current = pP.id;
+        try { setPrudenceTr(wlNormPrudence(JSON.parse(pP.valeur))); } catch (e) {}
+      }, [ctx.parametres]);
+      async function savePrudenceTr(nv) {
+        var val = JSON.stringify(nv);
+        var idP = prudenceIdRef.current;
+        if (!idP) {
+          var exP = (ctx.parametres || []).find(function(x) { return x && x.categorie === "tresorerie_prudence"; });
+          if (exP) idP = exP.id;
+        }
+        if (idP) {
+          var rP = await supabase.from("parametres").update({ valeur: val }).eq("id", idP);
+          if (rP.error) throw new Error(rP.error.message);
+        } else {
+          var rP2 = await supabase.from("parametres").insert({ categorie: "tresorerie_prudence", valeur: val, ordre: 0 }).select("id");
+          if (rP2.error) throw new Error(rP2.error.message);
+          if (rP2.data && rP2.data[0]) prudenceIdRef.current = rP2.data[0].id;
+        }
+      }
+      function changerPrudenceTr(o) {
+        var nv = wlNormPrudence(o);
+        prudenceVerRef.current++;
+        var verP = prudenceVerRef.current;
+        setPrudenceTr(nv);
+        if (prudenceTimerRef.current) clearTimeout(prudenceTimerRef.current);
+        prudenceTimerRef.current = setTimeout(function() {
+          // Enregistrements a la file (jamais 2 insertions concurrentes)
+          var avant = prudenceChaineRef.current || Promise.resolve();
+          prudenceChaineRef.current = avant.then(function() { return savePrudenceTr(nv); }).then(function() {
+            if (prudenceVerRef.current === verP) prudenceVerSauveeRef.current = verP;
+          }, function(e) {
+            prudenceVerSauveeRef.current = prudenceVerRef.current;
+            alert("Reglages de la courbe prudente non enregistres : " + (e && e.message ? e.message : e));
+          });
+        }, 900);
+      }
       useEffect(function() {
         var p = (ctx.parametres || []).find(function(x) { return x && x.categorie === "tresorerie_solde_actuel"; });
         if (p && p.valeur != null && p.valeur !== "") {
@@ -30033,6 +30184,14 @@
               var isoP = localISODate(d);
               if (!finProdTr[cId] || isoP > finProdTr[cId]) finProdTr[cId] = isoP;
             };
+            // Courbe prudente : metres projetes JOUR PAR JOUR des chantiers sans
+            // historique (vues N puis n+1 ; affectation = rejouable sans doublon)
+            var prodNeufsTr = Object.create(null);
+            var noterNeufTr = function(c, d, met, prix) {
+              var kN = String(c.id);
+              if (!prodNeufsTr[kN]) prodNeufsTr[kN] = { prix: prix, debutFutur: String(c.dateDebut || "").substring(0, 10) >= localISODate(now2), complet: false, jours: Object.create(null) };
+              prodNeufsTr[kN].jours[localISODate(d)] = met;
+            };
             // Recap banque : le MEME CA ventile par chantier (provenance des
             // encaissements attendus). Tableaux additifs, rien d'autre ne les lit.
             var nomChTr = function(c) { return String((c && (c.titre || c.site)) || "Chantier").trim(); };
@@ -30230,6 +30389,7 @@
                     if (totalProj + dayMet > restant) dayMet = restant - totalProj;
                     totalProj += dayMet;
                     if (dayMet > 0) noterProdTr(c.id, cursor);
+                    if (dayMet > 0 && fallbackLineaire) noterNeufTr(c, cursor, dayMet, prix);
                     // Index = mois de l'annee (0..11), aligne avec la boucle de rendu janvier->decembre
                     if (cursor.getFullYear() === now2.getFullYear()) {
                       caChantiersParMois[cursor.getMonth()] += dayMet * prix;
@@ -30241,6 +30401,7 @@
                 cursor.setDate(cursor.getDate() + 1); safeF++;
               }
               projNParChantier[c.id] = totalProj;
+              if (fallbackLineaire && totalProj >= restant - 0.01 && prodNeufsTr[String(c.id)]) prodNeufsTr[String(c.id)].complet = true;
             });
 
             // ── CA REALISE par mois (facturation reelle des sondeurs) ──
@@ -30484,8 +30645,8 @@
             //    ne sont alors pas recomptees). Sans cout/m mesurable : plancher =
             //    rythme bancaire reel (ajuste des emprunts), SEULEMENT les mois qui
             //    paient des travaux - apres les chantiers, charges fixes seules.
-            var decaissProjete = function(yD, mD, metPaye, travauxPayes, factFrsD, empD) {
-              var salD = salairesPourMois(yD, mD);
+            var decaissProjete = function(yD, mD, metPaye, travauxPayes, factFrsD, empD, salFn) {
+              var salD = (salFn || salairesPourMois)(yD, mD);
               var rD = { salaires: salD, factFrs: 0, varExploitation: null, metrageMois: metPaye || 0, plancher: null, theo: 0, total: 0 };
               if (coutVarMetre != null) {
                 // Les achats a 30 j sont dans le variable ; mais des factures 401
@@ -30776,11 +30937,13 @@
                       totP += dayM;
                       if (curS.getFullYear() === anCibleF) { caChN1[curS.getMonth()] += dayM * prixC; metChN1[curS.getMonth()] += dayM; }
                       noterProdTr(c.id, curS);
+                      if (sansHisto) noterNeufTr(c, curS, dayM, prixC);
                       if (curS.getFullYear() === anCibleF) ajoutChTr(caChN1ParCh, curS.getMonth(), nomChTr(c), dayM * prixC);
                     }
                   }
                   curS.setDate(curS.getDate() + 1); safeC2++;
                 }
+                if (sansHisto && totP >= restantC - 0.01 && prodNeufsTr[String(c.id)]) prodNeufsTr[String(c.id)].complet = true;
               });
               // Emprunts : mensualite EFFECTIVE de chaque mois n+1 (meme logique que
               // l'echeancier 24 mois : debut/fin effective respectes, traites reduites)
@@ -30841,7 +31004,7 @@
                   }
                 });
               }
-              return { trN1: trN1, soldeDebutN1: soldeDebutN1, caChN1: caChN1, caChN1ParCh: caChN1ParCh, caAcN1: caAcN1, caActivitesMensN1: caActivitesMens };
+              return { trN1: trN1, soldeDebutN1: soldeDebutN1, caChN1: caChN1, caChN1ParCh: caChN1ParCh, caAcN1: caAcN1, caActivitesMensN1: caActivitesMens, metChN1: metChN1 };
             };
             if (estVueN1) {
               var resN1 = computeTresoN1();
@@ -30855,6 +31018,93 @@
               totalInTr = trMois.reduce(function(s, x) { return s + x.encaiss; }, 0);
               totalOutTr = trMois.reduce(function(s, x) { return s + x.decaiss; }, 0);
               soldeSource = "chaine_n";
+            }
+            // ══ COURBE PRUDENTE (demo demo_treso_prudente.html validee 2026-11-30) ══
+            // MEME moteur que la courbe prevue ; 3 securites sur les mois A VENIR
+            // seulement (passes et mois en cours identiques) : clients payes a 45 j,
+            // pertes sur chantiers neufs (metres manquants fores apres la date de fin :
+            // payes plus tard, salaires plus longs), reserve imprevus par mois.
+            // Chainee : la vue n+1 part du solde PRUDENT de fin N. Ecart de fin
+            // d'annee decompose securite par securite (cumule dans l'ordre).
+            var prudTr = null;
+            try {
+              var vue24P = !!(estVueN1 && resN1);
+              var serieP = vue24P ? trMoisN.concat(resN1.trN1) : trMoisN;
+              var T_P = [], Met_P = [];
+              for (var kP = 0; kP < serieP.length; kP++) {
+                if (kP < 12) {
+                  T_P.push((caTravailChParMois[kP] || 0) + (caTravailAcParMois[kP] || 0));
+                  // decembre N : memes metres payes en janvier n+1 que la vue n+1
+                  Met_P.push(kP === 11 && !((metTravailParMois[11] || 0) > 0)
+                    ? (prixMoyenReelN > 0 ? (caTravailChParMois[11] || 0) / prixMoyenReelN : 0)
+                    : (metTravailParMois[kP] || 0));
+                } else {
+                  T_P.push((resN1.caChN1[kP - 12] || 0) + (resN1.caAcN1[kP - 12] || 0));
+                  Met_P.push(resN1.metChN1[kP - 12] || 0);
+                }
+              }
+              var pertesP = wlPertesNeufs(prodNeufsTr, currentYear, (currentYear + (vue24P ? 1 : 0)) + "-12-31");
+              var moisDebordP = Object.create(null);
+              Object.keys(pertesP.debord).forEach(function(isoDb) { moisDebordP[isoDb.substring(0, 7)] = true; });
+              var cacheSalP = Object.create(null);
+              var salairesPourMoisP = function(yS, mS) {
+                var kS = yS + "-" + String(mS + 1).padStart(2, "0");
+                if (!moisDebordP[kS]) return salairesPourMois(yS, mS);
+                if (cacheSalP[kS] === undefined) cacheSalP[kS] = wlMasseSalarialeMois(personnelDataAll, yS, mS, function(isoA) { return chantierActifTr(isoA) || !!pertesP.debord[isoA]; }, aujIsoTr);
+                return cacheSalP[kS];
+              };
+              var ratioActP = ratioActCh != null ? ratioActCh : 0;
+              var lancerP = function(oL) {
+                var dT_P = [], dM_P = [];
+                for (var kd = 0; kd < serieP.length; kd++) {
+                  dT_P.push(oL.pertes ? (pertesP.dCA[kd] || 0) * (kd === now2.getMonth() ? 1 : 1 + ratioActP) : 0);
+                  dM_P.push(oL.pertes ? (pertesP.dMet[kd] || 0) : 0);
+                }
+                return wlTresoPrudente({
+                  serie: serieP, cur: now2.getMonth(), T: T_P, Met: Met_P, dT: dT_P, dMet: dM_P,
+                  p: oL.delai === 30 ? 1 : (oL.delai === 60 ? 0 : 0.5),
+                  reserve: oL.reserve || 0, solde0: solde1erJanvier,
+                  decFn: function(kF, metPayeF, travF) {
+                    var sF = serieP[kF] || {};
+                    return decaissProjete(currentYear + Math.floor(kF / 12), kF % 12, metPayeF, travF, sF.factFrs || 0, (sF.detail && sF.detail.emprunts) || 0, oL.pertes ? salairesPourMoisP : null).total;
+                  }
+                });
+              };
+              var oPru = prudenceTr;
+              var resPD = lancerP(oPru);
+              var resPB = lancerP({ delai: oPru.delai, pertes: false, reserve: 0 });
+              var resPC = oPru.pertes ? lancerP({ delai: oPru.delai, pertes: true, reserve: 0 }) : resPB;
+              var offP = vue24P ? 12 : 0, finKP = offP + 11;
+              var vueP = resPD.slice(offP, offP + 12);
+              var dInP = 0, dOutP = 0, nbAVenirP = 0;
+              vueP.forEach(function(q, iq) {
+                if (!q.differe || !trMois[iq]) return;
+                nbAVenirP++;
+                dInP += q.encaiss - trMois[iq].encaiss;
+                dOutP += q.decaiss - trMois[iq].decaiss;
+              });
+              var minPruV = Math.min.apply(null, vueP.map(function(q) { return q.solde; }));
+              var minPruI = vueP.findIndex(function(q) { return q.solde === minPruV; });
+              prudTr = {
+                mois: vueP,
+                i0: vue24P ? 0 : now2.getMonth(),
+                soldeDebut: vue24P ? resPD[11].solde : solde1erJanvier,
+                fin: vueP[11].solde,
+                min: minPruV, minIdx: minPruI < 0 ? 0 : minPruI,
+                totalIn: totalInTr + dInP, totalOut: totalOutTr + dOutP,
+                nbAVenir: nbAVenirP,
+                nbReserve: resPD.slice(0, finKP + 1).filter(function(q) { return q.differe; }).length,
+                ecart: {
+                  prevu: trMois[11].solde,
+                  retard: resPB[finKP].solde - trMois[11].solde,
+                  pertes: resPC[finKP].solde - resPB[finKP].solde,
+                  reserve: resPD[finKP].solde - resPC[finKP].solde,
+                  prudent: resPD[finKP].solde
+                }
+              };
+            } catch (ePru) {
+              console.warn("[tresorerie] courbe prudente : " + (ePru && ePru.message ? ePru.message : ePru));
+              prudTr = null;
             }
             var fmtCaTr = function(v) {
               var sign = v < 0 ? "-" : "";
@@ -30979,8 +31229,9 @@
             var iwt = Wt - padT.l - padT.r;
             var iht = Ht - padT.t - padT.b;
             var valsTr = trMois.map(function(x) { return x.solde; });
-            var maxVt = Math.max.apply(null, valsTr);
-            var minVt = Math.min.apply(null, valsTr);
+            var valsDomT = (voirPrudentTr && prudTr) ? valsTr.concat(prudTr.mois.map(function(q) { return q.solde; })) : valsTr;
+            var maxVt = Math.max.apply(null, valsDomT);
+            var minVt = Math.min.apply(null, valsDomT);
             // Le domaine inclut la ligne du decouvert autorise pour qu'elle
             // reste toujours visible sur la courbe
             if (decouvertAutorise > 0) minVt = Math.min(minVt, -decouvertAutorise);
@@ -30995,6 +31246,50 @@
             var moyenneSolde = valsTr.reduce(function(s, v) { return s + v; }, 0) / valsTr.length;
             var linePts = trMois.map(function(x, i) { return xForT(i) + ',' + yForT(x.solde); }).join(' ');
             var yTicksT = [0, 0.25, 0.5, 0.75, 1].map(function(t) { return { v: maxVt - t * yRangeT, y: padT.t + t * iht }; });
+            // ── Courbe prudente : traces, ligne « Prudent » des cartes, bulle de survol ──
+            var voirPruT = !!(voirPrudentTr && prudTr);
+            var ptsPruT = voirPruT ? prudTr.mois.slice(prudTr.i0).map(function(q, j) { return xForT(prudTr.i0 + j) + "," + yForT(q.solde); }) : [];
+            var bandePruT = voirPruT ? trMois.slice(prudTr.i0).map(function(x, j) { return xForT(prudTr.i0 + j) + "," + yForT(x.solde); }).concat(ptsPruT.slice().reverse()).join(" ") : "";
+            var pruLigneTr = function(texte, extra) {
+              if (!voirPruT) return null;
+              return h("div", { style: { fontSize: 11.5, fontWeight: 700, color: "#fb923c", marginTop: 4, fontFamily: "monospace" } },
+                h("span", { style: { fontWeight: 600, opacity: 0.85 } }, "Prudent : "), texte,
+                extra ? h("div", { style: { fontWeight: 500, fontSize: 10, opacity: 0.9, marginTop: 1 } }, extra) : null);
+            };
+            var afficherBulleTr = function(iB) {
+              var bul = bulleTrRef.current, gd = guideTrRef.current;
+              if (!bul || !trMois[iB]) return;
+              var xB = trMois[iB], qB = voirPruT ? prudTr.mois[iB] : null;
+              var srcB = xB.source === "reel" ? "Reel (Compta)" : (xB.source === "reel_partiel" ? "Reel partiel + projection" : "Projete");
+              var lg = function(lab, val, col, petit) {
+                return '<div style="display:flex;justify-content:space-between;' + (petit ? 'font-size:10.5px;color:#a1a1aa' : 'color:' + col) + '"><span style="margin-right:14px">' + lab + '</span><span style="font-family:monospace">' + val + '</span></div>';
+              };
+              var html = '<b style="color:#e5e7eb">' + xB.d.toLocaleDateString("fr-FR", { month: "long", year: "numeric" }) + '</b> <span style="color:#71717a">[' + srcB + ']</span>'
+                + '<div style="margin-top:4px">' + lg("Solde prevu", fmtCaTr(xB.solde), "#c7d2fe") + '</div>'
+                + lg("entrees / sorties", "+" + fmtCaTr(xB.encaiss) + " / -" + fmtCaTr(xB.decaiss), "", true)
+                + lg("net du mois", (xB.net >= 0 ? "+" : "") + fmtCaTr(xB.net), "", true);
+              if (qB && qB.differe) {
+                var ecB = qB.solde - xB.solde;
+                html += '<div style="margin-top:4px">' + lg("Solde prudent", fmtCaTr(qB.solde), "#fdba74") + '</div>'
+                  + lg("entrees / sorties", "+" + fmtCaTr(qB.encaiss) + " / -" + fmtCaTr(qB.decaiss), "", true)
+                  + lg("net du mois", (qB.net >= 0 ? "+" : "") + fmtCaTr(qB.net), "", true)
+                  + '<div style="margin-top:4px;border-top:1px solid rgba(255,255,255,0.1);padding-top:4px">' + lg("Ecart", (ecB >= 0 ? "+" : "") + fmtCaTr(ecB), ecB < 0 ? "#fda4af" : "#86efac") + '</div>';
+              } else if (qB) {
+                html += '<div style="color:#71717a;font-size:10.5px;margin-top:3px">Mois passe ou en cours : identique dans les deux courbes</div>';
+              }
+              bul.innerHTML = html;
+              var xPct = xForT(iB) / Wt * 100;
+              if (iB <= 5) { bul.style.left = "calc(" + xPct + "% + 12px)"; bul.style.right = "auto"; }
+              else { bul.style.right = "calc(" + (100 - xPct) + "% + 12px)"; bul.style.left = "auto"; }
+              bul.style.display = "block";
+              // Ecran tactile : pas de « souris qui sort » -> on ferme au defilement
+              try { document.addEventListener("scroll", masquerBulleTr, { capture: true, passive: true, once: true }); } catch (eS) {}
+              if (gd) { gd.setAttribute("x1", xForT(iB)); gd.setAttribute("x2", xForT(iB)); gd.setAttribute("visibility", "visible"); }
+            };
+            var masquerBulleTr = function() {
+              if (bulleTrRef.current) bulleTrRef.current.style.display = "none";
+              if (guideTrRef.current) guideTrRef.current.setAttribute("visibility", "hidden");
+            };
             return h("div", { style: { background: "rgba(96,165,250,0.06)", border: "1px solid rgba(96,165,250,0.20)", borderRadius: 12, padding: 16, marginBottom: 16 } },
               h("div", { style: { marginBottom: 12 } },
                 h("div", { style: { fontSize: 14, fontWeight: 800, color: "#93c5fd", display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" } },
@@ -31067,20 +31362,24 @@
                 h("div", { style: { padding: "10px 12px", background: "rgba(129,140,248,0.15)", border: "1px solid rgba(129,140,248,0.35)", borderRadius: 8 } },
                   h("div", { style: { fontSize: 10, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: 0.5, fontWeight: 700, marginBottom: 4 } }, estVueN1 ? "Solde debut " + anneeCible : "Solde aujourd'hui"),
                   h("div", { style: { fontSize: 18, fontWeight: 800, color: soldeAujourdhui >= 0 ? "#c7d2fe" : "#fda4af", fontFamily: "monospace" } }, fmtCaTr(soldeAujourdhui) + " XPF"),
-                  h("div", { style: { fontSize: 10, color: "#a1a1aa", marginTop: 2 } }, estVueN1 ? "Chaine sur la courbe " + now2.getFullYear() : (soldeSource === "manuel" ? "Ancre manuel" : (soldeSource === "compta" ? "Solde bancaire Compta" : "Estimation")))
+                  h("div", { style: { fontSize: 10, color: "#a1a1aa", marginTop: 2 } }, estVueN1 ? "Chaine sur la courbe " + now2.getFullYear() : (soldeSource === "manuel" ? "Ancre manuel" : (soldeSource === "compta" ? "Solde bancaire Compta" : "Estimation"))),
+                  estVueN1 && prudTr ? pruLigneTr(fmtCaTr(prudTr.soldeDebut) + " XPF") : null
                 ),
                 h("div", { style: { padding: "10px 12px", background: "rgba(34,197,94,0.10)", border: "1px solid rgba(34,197,94,0.30)", borderRadius: 8 } },
                   h("div", { style: { fontSize: 10, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: 0.5, fontWeight: 700, marginBottom: 4 } }, estVueN1 ? "Encaissements " + anneeCible : "Encaissements a venir"),
-                  h("div", { style: { fontSize: 18, fontWeight: 800, color: "#86efac", fontFamily: "monospace" } }, fmtCaTr(totalInTr) + " XPF")
+                  h("div", { style: { fontSize: 18, fontWeight: 800, color: "#86efac", fontFamily: "monospace" } }, fmtCaTr(totalInTr) + " XPF"),
+                  prudTr ? pruLigneTr(fmtCaTr(prudTr.totalIn) + " XPF") : null
                 ),
                 h("div", { style: { padding: "10px 12px", background: "rgba(244,63,94,0.10)", border: "1px solid rgba(244,63,94,0.30)", borderRadius: 8 } },
                   h("div", { style: { fontSize: 10, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: 0.5, fontWeight: 700, marginBottom: 4 } }, estVueN1 ? "Decaissements " + anneeCible : "Decaissements a venir"),
-                  h("div", { style: { fontSize: 18, fontWeight: 800, color: "#fda4af", fontFamily: "monospace" } }, "-" + fmtCaTr(totalOutTr) + " XPF")
+                  h("div", { style: { fontSize: 18, fontWeight: 800, color: "#fda4af", fontFamily: "monospace" } }, "-" + fmtCaTr(totalOutTr) + " XPF"),
+                  prudTr ? pruLigneTr("-" + fmtCaTr(prudTr.totalOut) + " XPF") : null
                 ),
                 h("div", { style: { padding: "10px 12px", background: soldeFinTr >= soldeInit ? "rgba(34,197,94,0.10)" : "rgba(244,63,94,0.10)", border: "1px solid " + (soldeFinTr >= soldeInit ? "rgba(34,197,94,0.30)" : "rgba(244,63,94,0.30)"), borderRadius: 8 } },
                   h("div", { style: { fontSize: 10, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: 0.5, fontWeight: 700, marginBottom: 4 } }, "Solde fin de periode"),
                   h("div", { style: { fontSize: 18, fontWeight: 800, color: soldeFinTr >= soldeInit ? "#86efac" : "#fda4af", fontFamily: "monospace" } }, fmtCaTr(soldeFinTr) + " XPF"),
-                  h("div", { style: { fontSize: 10, color: "#a1a1aa", marginTop: 2 } }, "Delta " + (soldeFinTr - soldeInit >= 0 ? "+" : "") + fmtCaTr(soldeFinTr - soldeInit))
+                  h("div", { style: { fontSize: 10, color: "#a1a1aa", marginTop: 2 } }, "Delta " + (soldeFinTr - soldeInit >= 0 ? "+" : "") + fmtCaTr(soldeFinTr - soldeInit)),
+                  prudTr ? pruLigneTr(fmtCaTr(prudTr.fin) + " XPF", "ecart " + (prudTr.fin - soldeFinTr >= 0 ? "+" : "") + fmtCaTr(prudTr.fin - soldeFinTr)) : null
                 ),
                 (function() {
                   // Point bas evalue contre le DECOUVERT AUTORISE (pas contre 0) :
@@ -31099,7 +31398,12 @@
                       trMois[minIdxTr].d.toLocaleDateString("fr-FR", { month: "long", year: "numeric" })
                       + (decouvertAutorise > 0 ? (depasseDec
                           ? " - DEPASSE le decouvert de " + fmtCaTr(limiteDec - minSoldeTr)
-                          : " - marge sur decouvert : " + fmtCaTr(minSoldeTr - limiteDec)) : ""))
+                          : " - marge sur decouvert : " + fmtCaTr(minSoldeTr - limiteDec)) : "")),
+                    prudTr ? pruLigneTr(fmtCaTr(prudTr.min) + " XPF",
+                      (trMois[prudTr.minIdx] ? trMois[prudTr.minIdx].d.toLocaleDateString("fr-FR", { month: "long", year: "numeric" }) : "")
+                      + (decouvertAutorise > 0 ? (prudTr.min < limiteDec
+                          ? " - DEPASSE le decouvert de " + fmtCaTr(limiteDec - prudTr.min)
+                          : " - marge sur decouvert : " + fmtCaTr(prudTr.min - limiteDec)) : "")) : null
                   );
                 }())
               );
@@ -31149,14 +31453,16 @@
               ) : null,
               // ── Legende inline en tete du chart (style carburant) ──
               h("div", { style: { display: "flex", justifyContent: "flex-end", gap: 16, fontSize: 11, color: "#a1a1aa", marginBottom: 6, flexWrap: "wrap" } },
-                h("span", null, h("span", { style: { display: "inline-block", width: 12, height: 2, background: "#818cf8", verticalAlign: "middle", marginRight: 6 } }), "Solde net cumule"),
+                h("span", null, h("span", { style: { display: "inline-block", width: 12, height: 2, background: "#818cf8", verticalAlign: "middle", marginRight: 6 } }), "Solde prevu"),
+                prudTr ? h("span", { onClick: function() { setVoirPrudentTr(function(v) { return !v; }); }, title: "Afficher / masquer la courbe prudente", style: { cursor: "pointer", opacity: voirPrudentTr ? 1 : 0.45, textDecoration: voirPrudentTr ? "none" : "line-through" } },
+                  h("span", { style: { display: "inline-block", width: 12, height: 2, background: "#fb923c", verticalAlign: "middle", marginRight: 6 } }), "Solde prudent") : null,
                 h("span", null, h("span", { style: { display: "inline-block", width: 12, height: 0, borderTop: "2px dashed #fbbf24", verticalAlign: "middle", marginRight: 6 } }), "Moyenne : " + fmtCaTr(moyenneSolde) + " XPF"),
                 h("span", { style: { color: "#71717a" } }, "Seuil zero"),
                 h("span", null, h("span", { style: { display: "inline-block", width: 12, height: 0, borderTop: "2px dashed #f43f5e", verticalAlign: "middle", marginRight: 6 } })),
                 decouvertAutorise > 0 ? h("span", null, h("span", { style: { display: "inline-block", width: 12, height: 0, borderTop: "2px dashed #ef4444", verticalAlign: "middle", marginRight: 6 } }), "Decouvert autorise : -" + fmtCaTr(decouvertAutorise) + " XPF") : null
               ),
               // ── SVG polyline + aire degradee + moyenne pointillee (style carburant) ──
-              h("div", { style: { width: "100%" } },
+              h("div", { style: { width: "100%", position: "relative" }, onMouseLeave: masquerBulleTr },
                 h("svg", { viewBox: "0 0 " + Wt + " " + Ht, style: { width: "100%", height: "auto", display: "block" } },
                   // Gradient definition
                   h("defs", null,
@@ -31195,8 +31501,14 @@
                       h("text", { x: xToday + 4, y: padT.t + 10, fontSize: 9, fill: "#a5b4fc", fontFamily: "monospace", fontWeight: 700 }, "Aujourd'hui")
                     );
                   }()),
+                  // Bande orange entre prevu et prudent = ce que coutent les securites
+                  voirPruT && ptsPruT.length > 1 ? h("polygon", { points: bandePruT, fill: "rgba(251,146,60,0.13)" }) : null,
+                  // Guide vertical du survol (deplace en DOM direct)
+                  h("line", { ref: guideTrRef, x1: 0, y1: padT.t, x2: 0, y2: padT.t + iht, stroke: "rgba(255,255,255,0.25)", strokeWidth: 1, visibility: "hidden" }),
                   // Polyline principale (solde)
                   trMois.length > 1 ? h("polyline", { points: linePts, fill: "none", stroke: "#818cf8", strokeWidth: 2.5, strokeLinejoin: "round", strokeLinecap: "round" }) : null,
+                  // Courbe PRUDENTE (orange), partie du dernier point commun
+                  voirPruT && ptsPruT.length > 1 ? h("polyline", { points: ptsPruT.join(" "), fill: "none", stroke: "#fb923c", strokeWidth: 2.5, strokeLinejoin: "round", strokeLinecap: "round" }) : null,
                   // Points sur chaque mois - passe = plein, futur = plus clair
                   trMois.map(function(x, i) {
                     var col = x.solde >= 0 ? "#a5b4fc" : "#fda4af";
@@ -31211,9 +31523,75 @@
                   // Labels axe X (nom du mois)
                   trMois.map(function(x, i) {
                     return h("text", { key: "lx" + i, x: xForT(i), y: Ht - 10, textAnchor: "middle", fontSize: 9, fill: "#71717a", fontFamily: "monospace" }, x.d.toLocaleDateString("fr-FR", { month: "short" }));
+                  }),
+                  // Points de la courbe prudente (mois a venir)
+                  voirPruT ? prudTr.mois.map(function(q, i) {
+                    if (!q.differe) return null;
+                    return h("circle", { key: "pp" + i, cx: xForT(i), cy: yForT(q.solde), r: 3.5, fill: "#fb923c", stroke: "rgba(0,0,0,0.35)", strokeWidth: 1 });
+                  }) : null,
+                  // Zones de survol (bulle : solde prevu, prudent et ecart du mois)
+                  trMois.map(function(x, i) {
+                    var xaZ = i === 0 ? padT.l - 20 : (xForT(i - 1) + xForT(i)) / 2;
+                    var xbZ = i === trMois.length - 1 ? padT.l + iwt + 20 : (xForT(i) + xForT(i + 1)) / 2;
+                    return h("rect", { key: "hz" + i, x: xaZ, y: padT.t, width: Math.max(0, xbZ - xaZ), height: iht, fill: "transparent", onMouseEnter: function() { afficherBulleTr(i); }, onClick: function() { afficherBulleTr(i); } });
                   })
-                )
+                ),
+                h("div", { ref: bulleTrRef, style: { display: "none", position: "absolute", top: 4, pointerEvents: "none", background: "#0f1220", border: "1px solid rgba(255,255,255,0.14)", borderRadius: 8, padding: "9px 11px", fontSize: 11.5, lineHeight: 1.5, minWidth: 210, boxShadow: "0 8px 22px rgba(0,0,0,0.45)", zIndex: 5 } })
               ),
+              // ── Courbe prudente : ecart de fin d'annee + reglages ──
+              prudTr ? (function() {
+                var ecP = prudTr.ecart;
+                var sgP = function(v) { return (v >= 0 ? "+" : "") + fmtCaTr(v); };
+                var colP = function(v) { return v < 0 ? "#fda4af" : "#a1a1aa"; };
+                var lEc = function(lab, sous, val, col, fort) {
+                  return h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", fontSize: 12, padding: fort ? "7px 0 0" : "4px 0", color: fort ? "#fdba74" : "#d4d4d8", fontWeight: fort ? 800 : 400, borderTop: fort ? "1px solid rgba(251,146,60,0.35)" : "none", marginTop: fort ? 4 : 0 } },
+                    h("span", { style: { marginRight: 10 } }, lab, sous ? h("small", { style: { display: "block", color: "#71717a", fontSize: 10.5, marginTop: 1, fontWeight: 400 } }, sous) : null),
+                    h("span", { style: { fontFamily: "monospace", fontWeight: 700, whiteSpace: "nowrap", color: col } }, val));
+                };
+                var segP = function(actif, lab, onC) {
+                  return h("button", { key: lab, type: "button", onClick: onC, style: { fontSize: 11, fontWeight: 700, padding: "4px 11px", marginRight: 4, marginBottom: 4, borderRadius: 6, cursor: "pointer", border: "1px solid " + (actif ? "#fb923c" : "rgba(251,146,60,0.30)"), background: actif ? "#fb923c" : "rgba(251,146,60,0.06)", color: actif ? "#1a1d2e" : "#fdba74" } }, lab);
+                };
+                var boiteP = { background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: "12px 14px", minWidth: 0 };
+                var titreP = { fontSize: 11, textTransform: "uppercase", letterSpacing: 0.5, color: "#e5e7eb", fontWeight: 700, marginBottom: 10 };
+                var aideP = { fontSize: 10.5, color: "#71717a", marginTop: 3, lineHeight: 1.4 };
+                var nomP = { fontSize: 12, fontWeight: 700, color: "#e5e7eb", marginBottom: 6 };
+                var reglP = { padding: "8px 0", borderBottom: "1px solid rgba(255,255,255,0.06)" };
+                var resMF = String(Math.round(prudenceTr.reserve / 100000) / 10).replace(".", ",");
+                var finTxtP = "31/12/" + anneeCible;
+                return h("div", { className: "grid-2-col-mobile", style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginTop: 14 } },
+                  h("div", { style: boiteP },
+                    h("div", { style: titreP }, "Courbe prudente : ecart en fin d'annee"),
+                    lEc("Solde prevu au " + finTxtP, null, fmtCaTr(ecP.prevu), "#c7d2fe"),
+                    lEc("Clients payes a " + prudenceTr.delai + " j", prudenceTr.delai === 30 ? "comme la courbe prevue" : "argent decale a plus tard, pas perdu", sgP(ecP.retard), colP(ecP.retard)),
+                    lEc("Pertes chantiers neufs", prudenceTr.pertes ? "chantiers qui debordent : payes plus tard, salaires plus longs" : "desactive", sgP(ecP.pertes), colP(ecP.pertes)),
+                    lEc("Reserve imprevus", resMF + " MF x " + prudTr.nbReserve + " mois a venir" + (estVueN1 ? " (fin " + (anneeCible - 1) + " comprise)" : ""), sgP(ecP.reserve), colP(ecP.reserve)),
+                    lEc("Solde prudent au " + finTxtP, null, fmtCaTr(ecP.prudent), "#fdba74", true),
+                    !estVueN1 && prudTr.nbAVenir <= 1 ? h("div", { style: { fontSize: 10.5, color: "#71717a", marginTop: 6 } },
+                      (prudTr.nbAVenir === 0 ? "Plus aucun mois a venir en " + anneeCible : "En " + anneeCible + ", un seul mois reste a venir, d'ou un petit ecart") + " : voir " + (anneeCible + 1) + " (n+1).") : null
+                  ),
+                  h("div", { style: boiteP },
+                    h("div", { style: titreP }, "Reglages de la courbe prudente"),
+                    h("div", { style: reglP },
+                      h("div", { style: nomP }, "Delai de paiement des clients"),
+                      h("div", { style: { display: "flex", flexWrap: "wrap" } },
+                        [30, 45, 60].map(function(dl) { return segP(prudenceTr.delai === dl, dl === 30 ? "30 j (comme la courbe prevue)" : dl + " j", function() { changerPrudenceTr(Object.assign({}, prudenceTr, { delai: dl })); }); })),
+                      h("div", { style: aideP }, "45 j = la moitie des travaux d'un mois est payee le mois suivant, l'autre moitie le mois d'apres. Les fournisseurs restent payes a 30 j.")
+                    ),
+                    h("div", { style: reglP },
+                      h("div", { style: nomP }, "Pertes sur les chantiers pas encore commences"),
+                      h("div", { style: { display: "flex", flexWrap: "wrap" } },
+                        segP(prudenceTr.pertes, "Oui", function() { changerPrudenceTr(Object.assign({}, prudenceTr, { pertes: true })); }),
+                        segP(!prudenceTr.pertes, "Non", function() { changerPrudenceTr(Object.assign({}, prudenceTr, { pertes: false })); })),
+                      h("div", { style: aideP }, "Meme regle que l'Avancement : 30 % de pertes les 3 premiers jours (installation), puis 12 % (intemperies, pannes). Les metres non fores sont faits APRES la date de fin : le chantier deborde, il est paye plus tard et les salaires durent plus longtemps.")
+                    ),
+                    h("div", { style: Object.assign({}, reglP, { borderBottom: "none" }) },
+                      h("div", { style: nomP }, "Reserve imprevus : ", h("span", { style: { color: "#fdba74" } }, resMF + " MF"), " par mois"),
+                      h("input", { type: "range", min: 0, max: 5, step: 0.5, value: prudenceTr.reserve / 1000000, onChange: function(e) { changerPrudenceTr(Object.assign({}, prudenceTr, { reserve: (parseFloat(e.target.value) || 0) * 1000000 })); }, style: { width: "100%", accentColor: "#fb923c" } }),
+                      h("div", { style: aideP }, "Argent mis de cote chaque mois a venir pour une casse, une grosse reparation, un sinistre...")
+                    )
+                  )
+                );
+              })() : null,
               // ── Bouton pour afficher/masquer le tableau detaille mensuel ──
               h("button", {
                 onClick: function() { setShowTableauTr(function(v) { return !v; }); },
