@@ -27398,6 +27398,7 @@
       var prudenceTr = _prudTr[0]; var setPrudenceTr = _prudTr[1];
       var bulleTrRef = useRef(null);
       var guideTrRef = useRef(null);
+      var autoPubRef = useRef({});   // auto-publication previsionnel -> app Compta (anti-doublon)
       var prudenceIdRef = useRef(null);
       var prudenceTimerRef = useRef(null);
       var prudenceChaineRef = useRef(null);
@@ -30849,6 +30850,32 @@
             // Totaux annee complete (passe + futur) - utilises pour info
             var totalInAnnee = trMois.reduce(function(s, x) { return s + x.encaiss; }, 0);
             var totalOutAnnee = trMois.reduce(function(s, x) { return s + x.decaiss; }, 0);
+
+            // ── Auto-publication du previsionnel vers l'app Compta (ecran Leviers) ──
+            // Des que la serie de l'annee affichee change, on l'ecrit dans parametres
+            // (categorie previsionnel_treso_cache, objet par annee), debounce 1,2 s.
+            // L'app Compta a ainsi toujours la courbe a jour, sans aucun clic.
+            (function() {
+              try {
+                var sigAP = String(anneeCible) + ":" + Math.round(soldeInit) + ":" + Math.round(soldeFinTr) + ":" + trMois.length;
+                if (autoPubRef.current.sig !== sigAP) {
+                  autoPubRef.current.sig = sigAP;
+                  if (autoPubRef.current.timer) clearTimeout(autoPubRef.current.timer);
+                  autoPubRef.current.timer = setTimeout(function() {
+                    try {
+                      var serieAP = trMois.map(function(m) { return { mois: (m.d ? (m.d.getFullYear() + "-" + ("0" + (m.d.getMonth() + 1)).slice(-2)) : (m.mois || "")), solde: Math.round(m.solde || 0), source: m.source || "projete" }; });
+                      var exAP = (ctx.parametres || []).find(function(x) { return x && x.categorie === "previsionnel_treso_cache"; });
+                      var objAP = {};
+                      if (exAP && exAP.valeur) { try { var prevAP = JSON.parse(exAP.valeur); if (prevAP && !prevAP.serie) objAP = prevAP; } catch (e) { objAP = {}; } }
+                      objAP[String(anneeCible)] = { generatedAt: new Date().toISOString(), annee: anneeCible, soldeInit: Math.round(soldeInit || 0), serie: serieAP, auto: true };
+                      var valAP = JSON.stringify(objAP);
+                      var prAP = exAP ? supabase.from("parametres").update({ valeur: valAP }).eq("id", exAP.id) : supabase.from("parametres").insert({ categorie: "previsionnel_treso_cache", valeur: valAP, ordre: 0 });
+                      if (prAP && prAP.then) prAP.then(function() {}, function() {});
+                    } catch (e) {}
+                  }, 1200);
+                }
+              } catch (e) {}
+            }());
 
             // ── PLAN vs REEL (annee a date) : sur les mois CLOTURES ET saisis en compta ──
             // Encaissements : prevu = travaux du mois precedent (previsionnel) ; reel = 512 in.
