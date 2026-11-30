@@ -33332,6 +33332,10 @@
       // lit encore l'ancien statut : on le recouvre, sinon le rapport « revenait »
       // en Soumis (Tomy 2026-11-30 : « des fois ca ne marche pas de suite »).
       var statutsLocauxRef = useRef({});
+      // « Accepter » (releves a verifier) : la ligne disparait au 1er clic, le
+      // 2e clic d'un double-clic tombait sur la ligne SUIVANTE et la validait
+      // sans l'avoir regardee -> clics a moins de 600 ms ignores.
+      var accepterClicRef = useRef(0);
       var appliquerStatutsLocaux = function(type, liste, debutCharge) {
         var loc = statutsLocauxRef.current, pre = type + "-";
         if (!Object.keys(loc).some(function(k) { return k.indexOf(pre) === 0; })) return liste;
@@ -33340,6 +33344,8 @@
           if (!e) return x;
           // Chargement parti APRES la confirmation : la base fait foi
           if (e.confirmeA != null && e.confirmeA < debutCharge) { delete loc[cle]; return x; }
+          // Jamais de reponse (reseau bloque) : au-dela de 30 s la base refait foi
+          if (e.confirmeA == null && e.poseA && Date.now() - e.poseA > 30000) { delete loc[cle]; return x; }
           return Object.assign({}, x, e.champs);
         });
       };
@@ -33721,7 +33727,7 @@
         var ligneAvant = (listeAuClic || []).find(function(x) { return x.id === id; });
         var avant = {};
         Object.keys(champs).forEach(function(k) { avant[k] = ligneAvant ? ligneAvant[k] : null; });
-        var ent = { champs: champs, confirmeA: null };
+        var ent = { champs: champs, confirmeA: null, poseA: Date.now() };
         statutsLocauxRef.current[cle] = ent;
         setter(function(prev) { return (prev || []).map(function(x) { return x.id === id ? Object.assign({}, x, champs) : x; }); });
         var traiter = function(res) {
@@ -33734,7 +33740,7 @@
               setter(function(prev) { return (prev || []).map(function(x) { return x.id === id ? Object.assign({}, x, avant) : x; }); });
             }
             var msg = res && res.error ? (res.error.message || String(res.error)) : "aucune ligne modifiee (droits insuffisants ?)";
-            alert("Statut NON enregistre : " + msg + "\nL'ancien statut est remis, reessaie.");
+            alert("Statut NON enregistre : " + msg + (dernier ? "\nL'ancien statut est remis, reessaie." : ""));
             return false;
           }
           if (dernier) {
@@ -33987,7 +33993,7 @@
         if (!/^\d{4}-\d{2}-\d{2}$/.test(nouveau)) { alert("Format de date invalide. Utilise AAAA-MM-JJ."); return; }
         supabase.from("releves_heures").update({ date_releve: nouveau }).eq("id", c.id).select().single().then(function(res) {
           if (res.error) { alert("Erreur mise a jour : " + res.error.message); return; }
-          setRels(rels.map(function(x) { return x.id === c.id ? res.data : x; }));
+          setRels(function(prevL) { return (prevL || []).map(function(x) { return x.id === c.id ? res.data : x; }); });
           if (showToast) showToast("Date du releve modifiee", "success");
         });
       };
@@ -33997,7 +34003,7 @@
         var libelle = "Releve " + emp + (c.date_releve ? " du " + fmtDate(c.date_releve) : "") + (c.sondeuse_code ? " — " + c.sondeuse_code : "");
         if (!confirm("Supprimer ce releve d'heures ?\n\n" + libelle + "\n\n(Sauvegarde dans la corbeille pendant 30 jours, restaurable depuis Administration > Corbeille)")) return;
         softDeleteRow("releves_heures", c, libelle, ctx.userEmail).then(function() {
-          setRels(rels.filter(function(x) { return x.id !== c.id; }));
+          setRels(function(prevL) { return (prevL || []).filter(function(x) { return x.id !== c.id; }); });
           if (showToast) showToast("Deplace dans la corbeille (30j)", "success");
           setExpanded(null);
         }).catch(function(e) { alert("Erreur : " + e.message); });
@@ -34333,7 +34339,7 @@
         });
         var updatedLocal = Object.assign({}, rap, { sondages: sondages });
         // Maj optimiste de l'UI
-        setRaps(raps.map(function(x) { return x.id === rapportId ? updatedLocal : x; }));
+        setRaps(function(prevL) { return (prevL || []).map(function(x) { return x.id === rapportId ? updatedLocal : x; }); });
         if (ctx.setDbRapportsForage) {
           var cur = ctx.dbRapportsForage || [];
           ctx.setDbRapportsForage(cur.map(function(x) { return x.id === rapportId ? Object.assign({}, x, { sondages: sondages }) : x; }));
@@ -34342,7 +34348,7 @@
           if (res.error) {
             alert("Erreur enregistrement reforage : " + res.error.message);
             // Rollback UI
-            setRaps(raps.map(function(x) { return x.id === rapportId ? rap : x; }));
+            setRaps(function(prevL) { return (prevL || []).map(function(x) { return x.id === rapportId ? rap : x; }); });
           } else if (showToast) {
             showToast(facturable ? "Reforage marque facturable" : "Reforage marque non facturable", "success");
           }
@@ -34360,7 +34366,7 @@
           return copy;
         });
         var updatedLocal = Object.assign({}, rap, { sondages: sondages });
-        setRaps(raps.map(function(x) { return x.id === rapportId ? updatedLocal : x; }));
+        setRaps(function(prevL) { return (prevL || []).map(function(x) { return x.id === rapportId ? updatedLocal : x; }); });
         if (ctx.setDbRapportsForage) {
           var cur = ctx.dbRapportsForage || [];
           ctx.setDbRapportsForage(cur.map(function(x) { return x.id === rapportId ? Object.assign({}, x, { sondages: sondages }) : x; }));
@@ -34368,7 +34374,7 @@
         supabase.from("rapports_forage").update({ sondages: sondages }).eq("id", rapportId).then(function(res) {
           if (res.error) {
             alert("Erreur enregistrement facturable : " + res.error.message);
-            setRaps(raps.map(function(x) { return x.id === rapportId ? rap : x; }));
+            setRaps(function(prevL) { return (prevL || []).map(function(x) { return x.id === rapportId ? rap : x; }); });
           } else if (showToast) {
             if (value === true) showToast("Sondage marque facturable", "success");
             else if (value === false) showToast("Sondage marque non facturable", "success");
@@ -34386,7 +34392,7 @@
           "et un nouveau lien pour re-signer.\n" +
           "Le diff avant/apres reste archive.")) return;
         updateStatut("rapports_forage", r.id, "envoye", function(updated) {
-          setRaps(raps.map(function(x) { return x.id === r.id ? updated : x; }));
+          setRaps(function(prevL) { return (prevL || []).map(function(x) { return x.id === r.id ? updated : x; }); });
           if (ctx.setDbRapportsForage) {
             var cur = ctx.dbRapportsForage || [];
             ctx.setDbRapportsForage(cur.map(function(x) { return x.id === r.id ? updated : x; }));
@@ -34421,7 +34427,7 @@
         };
         supabase.from("rapports_forage").update(payload).eq("id", r.id).select().single().then(function(res) {
           if (res.error) { alert("Erreur restauration : " + res.error.message); return; }
-          setRaps(raps.map(function(x) { return x.id === r.id ? res.data : x; }));
+          setRaps(function(prevL) { return (prevL || []).map(function(x) { return x.id === r.id ? res.data : x; }); });
           if (ctx.setDbRapportsForage) {
             var cur = ctx.dbRapportsForage || [];
             ctx.setDbRapportsForage(cur.map(function(x) { return x.id === r.id ? res.data : x; }));
@@ -34434,7 +34440,7 @@
         var libelle = "Rapport #" + r.id + (r.sondeuse_code ? " " + r.sondeuse_code : "") + (r.date_rapport ? " du " + fmtDate(r.date_rapport) : "");
         if (!confirm("Supprimer ce rapport ?\n\n" + libelle + "\n\n(Sauvegarde dans la corbeille pendant 30 jours, restaurable depuis Administration > Corbeille)")) return;
         softDeleteRow("rapports_forage", r, libelle, ctx.userEmail).then(function() {
-          setRaps(raps.filter(function(x) { return x.id !== r.id; }));
+          setRaps(function(prevL) { return (prevL || []).filter(function(x) { return x.id !== r.id; }); });
           if (ctx.setDbRapportsForage) {
             var current = ctx.dbRapportsForage || [];
             ctx.setDbRapportsForage(current.filter(function(x) { return x.id !== r.id; }));
@@ -34716,7 +34722,7 @@
                       // Il sort alors de la rubrique "A verifier" (les alertes IA ne
                       // s'appliquent qu'aux releves en_attente) sans avoir a l'ouvrir.
                       r.statut === "en_attente" ? h("span", {
-                        onClick: function(ev) { ev.stopPropagation(); updateReleveStatut(r.id, "valide_admin"); },
+                        onClick: function(ev) { ev.stopPropagation(); var tA = Date.now(); if (tA - accepterClicRef.current < 600) return; accepterClicRef.current = tA; updateReleveStatut(r.id, "valide_admin"); },
                         title: "Accepter ce releve tel quel (il sort de la liste a verifier)",
                         style: { display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11.5, color: "#86efac", fontWeight: 700, padding: "3px 9px", borderRadius: 6, border: "1px solid rgba(34,197,94,0.40)", background: "rgba(34,197,94,0.12)", cursor: "pointer" }
                       }, h(Icon, { name: "check", size: 12, color: "#86efac" }), "Accepter") : null,
@@ -37898,7 +37904,7 @@
           showToast: showToast,
           onClose: function() { setEditingRapportId(null); },
           onSaved: function(updated) {
-            setRaps(raps.map(function(x) { return x.id === updated.id ? updated : x; }));
+            setRaps(function(prevL) { return (prevL || []).map(function(x) { return x.id === updated.id ? updated : x; }); });
             setEditingRapportId(null);
             // Rapport DEJA SIGNE modifie -> proposer la nouvelle signature
             if (updated && updated.signed_client_at) { if (canRenvoyerSigne) renvoyerPourNouvelleSignature(updated); return; }
@@ -38055,7 +38061,7 @@
           personnelMap: personnelMap,
           onClose: function() { setEditingReleve(null); },
           onSaved: function(updated) {
-            setRels(rels.map(function(x) { return x.id === updated.id ? updated : x; }));
+            setRels(function(prevL) { return (prevL || []).map(function(x) { return x.id === updated.id ? updated : x; }); });
             setEditingReleve(null);
           }
         }) : null,
