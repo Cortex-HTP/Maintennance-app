@@ -33325,6 +33325,24 @@
       // Filtre employe pour la vue liste des Releves d'heures (par ligne : personnel_id)
       var _filtEmployeRel = useState("__all__"); var filtEmployeRel = _filtEmployeRel[0]; var setFiltEmployeRel = _filtEmployeRel[1];
       var _refresh = useState(0);     var refreshFlag = _refresh[0]; var setRefreshFlag = _refresh[1];
+      // Statuts ecrits DEPUIS cet ecran (Valider, Accepter, Re-mettre soumis...)
+      // en attente de confirmation ou confirmes depuis peu :
+      // { "r-12": { champs: { statut: ... }, confirmeA: ms | null } }.
+      // Un rechargement (temps reel / filet 2 min) PARTI AVANT la confirmation
+      // lit encore l'ancien statut : on le recouvre, sinon le rapport « revenait »
+      // en Soumis (Tomy 2026-11-30 : « des fois ca ne marche pas de suite »).
+      var statutsLocauxRef = useRef({});
+      var appliquerStatutsLocaux = function(type, liste, debutCharge) {
+        var loc = statutsLocauxRef.current, pre = type + "-";
+        if (!Object.keys(loc).some(function(k) { return k.indexOf(pre) === 0; })) return liste;
+        return (liste || []).map(function(x) {
+          var cle = pre + x.id, e = loc[cle];
+          if (!e) return x;
+          // Chargement parti APRES la confirmation : la base fait foi
+          if (e.confirmeA != null && e.confirmeA < debutCharge) { delete loc[cle]; return x; }
+          return Object.assign({}, x, e.champs);
+        });
+      };
       var _editingRapportId = useState(null); var editingRapportId = _editingRapportId[0]; var setEditingRapportId = _editingRapportId[1];
       var _editingReleve = useState(null); var editingReleve = _editingReleve[0]; var setEditingReleve = _editingReleve[1];
       // Modal de planification d'une demande d'intervention -> creation d'une intervention reelle
@@ -33459,6 +33477,7 @@
         // (realtime + filet de securite) sont SILENCIEUX : la liste se met a jour en place,
         // sans repasser par l'ecran "Chargement..." (source du "rechargement" visible).
         if (refreshFlag === 0) setLoading(true);
+        var debutCharge = Date.now();
         // Cols light : on exclut les signatures base64 (lourdes) du fetch en boucle.
         // Elles sont charges a la demande quand l'utilisateur expand une ligne (cf. fetchSignatures()).
         // signature_png EXCLUE du fetch en boucle : 538 releves x ~26 Ko de base64
@@ -33511,7 +33530,7 @@
           // Une reponse en ERREUR ne doit JAMAIS vider une liste deja affichee
           // (cause des releves qui "disparaissaient d'un coup") : en cas d'erreur
           // sur une table, on GARDE l'etat courant (le warn ci-dessus trace).
-          if (!results[0].error) setRels(results[0].data || []);
+          if (!results[0].error) setRels(appliquerStatutsLocaux("h", results[0].data || [], debutCharge));
           if (!results[1].error) setConges(results[1].data || []);
           // Fusionne les 2 sources : bons_commande (sondeurs) + commandes_materiel_mec (mecanos).
           // On normalise les commandes mecano au format attendu par renderCommandes/applyFilter :
@@ -33542,7 +33561,7 @@
           // Commandes : 2 sources fusionnees -> on n'ecrase que si les DEUX ont repondu
           if (!results[2].error && !(results[6] && results[6].error)) setCmds(allCmds);
           if (!results[3].error) setInts(results[3].data || []);
-          if (!results[4].error) setRaps(results[4].data || []);
+          if (!results[4].error) setRaps(appliquerStatutsLocaux("r", results[4].data || [], debutCharge));
           if (!(results[5] && results[5].error)) setCarbs((results[5] && results[5].data) || []);
           if (results[7] && results[7].error) console.warn("[soumissions] validations:", results[7].error.message);
           else setVals((results[7] && results[7].data) || []);
@@ -33693,16 +33712,48 @@
         demande_modification: "Demande de modification"
       };
 
+      // Ecriture d'un statut (rapports, releves) : le badge change TOUT DE SUITE,
+      // la reponse de la base est fusionnee sur la liste A JOUR (jamais sur la
+      // copie du moment du clic : valider A puis B avant la reponse de A faisait
+      // revenir A en Soumis), et si la base refuse on remet l'ancien statut.
+      var ecrireStatutLocal = function(type, setter, listeAuClic, table, id, champs) {
+        var cle = type + "-" + id;
+        var ligneAvant = (listeAuClic || []).find(function(x) { return x.id === id; });
+        var avant = {};
+        Object.keys(champs).forEach(function(k) { avant[k] = ligneAvant ? ligneAvant[k] : null; });
+        var ent = { champs: champs, confirmeA: null };
+        statutsLocauxRef.current[cle] = ent;
+        setter(function(prev) { return (prev || []).map(function(x) { return x.id === id ? Object.assign({}, x, champs) : x; }); });
+        var traiter = function(res) {
+          var ok = res && !res.error && Array.isArray(res.data) && res.data.length > 0;
+          // Un clic plus recent sur la meme ligne a pris la main : on ne touche a rien
+          var dernier = statutsLocauxRef.current[cle] === ent;
+          if (!ok) {
+            if (dernier) {
+              delete statutsLocauxRef.current[cle];
+              setter(function(prev) { return (prev || []).map(function(x) { return x.id === id ? Object.assign({}, x, avant) : x; }); });
+            }
+            var msg = res && res.error ? (res.error.message || String(res.error)) : "aucune ligne modifiee (droits insuffisants ?)";
+            alert("Statut NON enregistre : " + msg + "\nL'ancien statut est remis, reessaie.");
+            return false;
+          }
+          if (dernier) {
+            ent.confirmeA = Date.now();
+            setter(function(prev) { return (prev || []).map(function(x) { return x.id === id ? Object.assign({}, x, res.data[0]) : x; }); });
+          }
+          if (showToast) showToast("Statut mis a jour", "success");
+          return true;
+        };
+        return supabase.from(table).update(champs).eq("id", id).select("id," + Object.keys(champs).join(","))
+          .then(traiter, function(e) { return traiter({ error: e }); });
+      };
+
       // Validation des releves d'heures par l'admin/responsable du personnel
       var updateReleveStatut = function(id, st) {
-        var extra = {};
-        if (st === "valide_admin" || st === "refuse") extra.valide_at = new Date().toISOString();
-        else if (st === "en_attente") extra.valide_at = null;
-        supabase.from("releves_heures").update(Object.assign({ statut: st }, extra)).eq("id", id).select().single().then(function(res) {
-          if (res.error) { alert("Erreur mise a jour : " + res.error.message); return; }
-          setRels(rels.map(function(x) { return x.id === id ? res.data : x; }));
-          if (showToast) showToast("Statut mis a jour", "success");
-        });
+        var champs = { statut: st };
+        if (st === "valide_admin" || st === "refuse") champs.valide_at = new Date().toISOString();
+        else if (st === "en_attente") champs.valide_at = null;
+        return ecrireStatutLocal("h", setRels, rels, "releves_heures", id, champs);
       };
 
       // ── Triage IA : analyse Claude des releves d'heures ──
@@ -34238,9 +34289,7 @@
         });
       };
       var updateRapportStatut = function(id, st) {
-        updateStatut("rapports_forage", id, st, function(updated) {
-          setRaps(raps.map(function(x) { return x.id === id ? updated : x; }));
-        });
+        return ecrireStatutLocal("r", setRaps, raps, "rapports_forage", id, { statut: st });
       };
       // Bascule facturable/non d'un sondage SANS passer par l'edition complete.
       // Liste des commentaires "toggleables" (facturabilite ajustable par le responsable).
