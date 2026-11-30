@@ -45157,6 +45157,11 @@
       var canalRef = React.useRef(null); canalRef.current = canal;
       var openRef = React.useRef(false); openRef.current = open;
       var vueRef = React.useRef("liste"); vueRef.current = vue;
+      // Lu PAR COMPTE (2026-12-01) : conversation reellement affichee ->
+      // signalee au serveur (plus de notification pour ces messages sur aucun
+      // appareil du compte, pastilles « non lu » alignees partout)
+      var luSignaleRef = React.useRef({});
+      var luProprioRef = React.useRef("");
       var bootRef = React.useRef(0);
       var bootTimerRef = React.useRef(null);
       var lireCacheFil = function(c) {
@@ -45209,11 +45214,24 @@
       var lastReads = function() {
         try { return JSON.parse(localStorage.getItem("wl_admin_chat_lastread") || "{}") || {}; } catch (e) { return {}; }
       };
+      var signalerLu = function(c, id) {
+        id = parseInt(id, 10) || 0;
+        if (!id || !c) return;
+        // Onglet cache / ecran verrouille : pas vraiment lu (repris au retour)
+        if (document.visibilityState && document.visibilityState !== "visible") return;
+        if ((luSignaleRef.current[c] || 0) >= id) return;
+        luSignaleRef.current[c] = id;
+        api("POST", null, { action: "lu", canal: c, id: id }).catch(function() {
+          if (luSignaleRef.current[c] === id) luSignaleRef.current[c] = 0; // retente au prochain affichage
+        });
+      };
       var setLastRead = function(c, id) {
         try {
           var m = lastReads(); m[c] = Math.max(m[c] || 0, id || 0);
           localStorage.setItem("wl_admin_chat_lastread", JSON.stringify(m));
         } catch (e) {}
+        // Lu pour le COMPTE seulement si ce fil est sous les yeux
+        if (openRef.current && vueRef.current === "fil" && canalRef.current === c) signalerLu(c, id);
       };
       var api = function(method, params, body) {
         return supabase.auth.getSession().then(function(s) {
@@ -45275,6 +45293,17 @@
       var rafraichirBoot = function() {
         api("GET", "action=bootstrap").then(function(d) {
           setBoot(d);
+          // Changement de compte : rien de l'ancien ne doit etre re-signale
+          var moiCodeB = d && d.moi && d.moi.code ? String(d.moi.code) : "";
+          if (moiCodeB !== luProprioRef.current) { luSignaleRef.current = {}; luProprioRef.current = moiCodeB; }
+          // Lu sur un AUTRE appareil du compte : aligne le « non lu » local
+          if (d && d.lus && typeof d.lus === "object" && !Array.isArray(d.lus)) {
+            try {
+              var mL = lastReads();
+              Object.keys(d.lus).forEach(function(cL) { var vL = parseInt(d.lus[cL], 10) || 0; if (vL > (mL[cL] || 0)) mL[cL] = vL; });
+              localStorage.setItem("wl_admin_chat_lastread", JSON.stringify(mL));
+            } catch (eL) {}
+          }
           try { localStorage.setItem("wl_admin_chat_cache_boot", JSON.stringify(d)); } catch (eC) {}
           var lus = lastReads();
           var n = 0;
@@ -45356,6 +45385,17 @@
           if (chB) { try { supabase.removeChannel(chB); } catch (e2) {} }
           if (bootTimerRef.current) { clearTimeout(bootTimerRef.current); bootTimerRef.current = null; }
         };
+      }, []);
+      // Retour sur l'onglet avec un fil ouvert : ce qui est affiche devient lu
+      useEffect(function() {
+        var surVisible = function() {
+          if (document.visibilityState !== "visible") return;
+          if (!openRef.current || vueRef.current !== "fil" || !canalRef.current) return;
+          var dl = msgsRef.current.length ? msgsRef.current[msgsRef.current.length - 1].id : 0;
+          if (dl) signalerLu(canalRef.current, dl);
+        };
+        document.addEventListener("visibilitychange", surVisible);
+        return function() { document.removeEventListener("visibilitychange", surVisible); };
       }, []);
       // Poll du fil ouvert (filet de securite, le broadcast fait l'instantane)
       useEffect(function() {
