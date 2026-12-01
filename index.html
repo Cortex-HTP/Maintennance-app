@@ -3140,6 +3140,62 @@
       return { done: done, total: arr.length };
     }
     function newGammeId() { return "g" + Date.now() + "_" + Math.floor(Math.random() * 1000); }
+    // ─── Sous-gammes (2026-12-01) ───
+    // Une etape peut se detailler en OPERATIONS : item.sous = [{ id, label, done,
+    // pieceType, pieceRef, pieceLabel, quantite, prixUnitaire, tempsH, date }]
+    // (meme sous-ligne que l'etape). Regles : cocher toutes les operations coche
+    // l'etape, cocher l'etape coche ses operations, decocher une operation
+    // decoche l'etape. La date se remplit quand on coche : date de
+    // l'intervention si elle est passee (saisie apres coup), sinon aujourd'hui.
+    function gammeDateDuJour(dateDefaut) {
+      var auj = localISODate();
+      var d = String(dateDefaut || "").substring(0, 10);
+      return /^\d{4}-\d{2}-\d{2}$/.test(d) && d <= auj ? d : auj;
+    }
+    function gammeCocher(item, v, dateDefaut) {
+      var maj = { done: v };
+      var dj = gammeDateDuJour(dateDefaut);
+      if (v && !item.date) maj.date = dj;
+      if (!v) maj.date = undefined;
+      if (Array.isArray(item.sous) && item.sous.length) {
+        maj.sous = item.sous.map(function(so) {
+          var o = Object.assign({}, so, { done: v });
+          if (v && !so.date) o.date = dj;
+          if (!v) o.date = undefined;
+          return o;
+        });
+      }
+      return maj;
+    }
+    function gammeMajSous(item, j, patch, dateDefaut) {
+      var sous = (Array.isArray(item.sous) ? item.sous : []).slice();
+      var avant = sous[j] || {};
+      var o = Object.assign({}, avant, patch);
+      if (patch.done === true && !avant.done && !o.date) o.date = gammeDateDuJour(dateDefaut);
+      if (patch.done === false && avant.done) o.date = undefined;
+      sous[j] = o;
+      var maj = { sous: sous };
+      if (patch.done === true && sous.every(function(so) { return so && so.done; }) && !item.done) {
+        maj.done = true;
+        if (!item.date) maj.date = gammeDateDuJour(dateDefaut);
+      }
+      if (patch.done === false && item.done) { maj.done = false; maj.date = undefined; }
+      return maj;
+    }
+    // Etapes + operations a plat (operation marquee _sous, avec le libelle et
+    // la date de son etape) : pieces changees, couts, recherche, exports
+    function gammeEtapesAplaties(gamme) {
+      var out = [];
+      (Array.isArray(gamme) ? gamme : []).forEach(function(g) {
+        if (!g) return;
+        out.push(g);
+        (Array.isArray(g.sous) ? g.sous : []).forEach(function(so) {
+          if (!so) return;
+          out.push(Object.assign({}, so, { _sous: true, _parentLabel: String(g.label || ""), _dateParent: g.date || "" }));
+        });
+      });
+      return out;
+    }
 
     // ─── Recherche : texte compare sans majuscules ni accents ───────────
     // "Vérifier" est trouve en tapant "verifier" ; la ponctuation est conservee.
@@ -3150,7 +3206,7 @@
     // Recherche sur une intervention : titre, commentaire, description du probleme, plan et
     // contenu de la gamme (libelle des etapes, reference et designation de la piece)
     function rechTexteGamme(gamme) {
-      return (Array.isArray(gamme) ? gamme : []).map(function(g) {
+      return gammeEtapesAplaties(gamme).map(function(g) {
         if (!g) return "";
         var ref = String(g.pieceRef || "").trim(), pl = String(g.pieceLabel || "").trim();
         return String(g.label || "") + " " + ref + " " + (pl !== ref ? pl : "");
@@ -3271,14 +3327,24 @@
         var eq = (it.EquipementId != null && eqParId[String(it.EquipementId)]) || eqParTitre[String(it.Equipement || "").trim().toUpperCase()] || null;
         var eqNom = String((eq && eq.Title) || it.Equipement || "").trim() || "Sans machine";
         var eqKey = eqNom.toUpperCase();
-        gamme.forEach(function(g) {
+        gamme.forEach(function(gP) {
+          if (!gP) return;
+          var opsP = (Array.isArray(gP.sous) ? gP.sous : []).filter(Boolean).map(function(so) { return Object.assign({}, so, { _sous: true, _dateParent: gP.date || "" }); });
+          var clesOps = Object.create(null);
+          opsP.forEach(function(op) { if (op.done) { var pcO = pcPieceDeEtape(op, pieces, piecesEquipements, eq); if (pcO) clesOps[pcO.key] = true; } });
+          [gP].concat(opsP).forEach(function(g, kG) {
           if (!g || !g.done) return;
           var pc = pcPieceDeEtape(g, pieces, piecesEquipements, eq);
           if (!pc) return;
+          if (kG === 0 && clesOps[pc.key]) return;
           var q = parseFloat(g.quantite);
           var pu = parseFloat(g.prixUnitaire);
           if (!(pu > 0)) pu = pc.piece ? (parseFloat(pc.piece.PrixUnitaire) || 0) : 0;
-          out.push({ key: pc.key, piece: pc.piece, ref: pc.ref, des: pc.des, unite: String(g.unite || "u"), eqKey: eqKey, eqNom: eqNom, date: date, jour: jour, qte: q > 0 ? q : 1, prix: pu > 0 ? pu : 0, interId: it.Id, interTitre: String(it.Title || it.Plan || "Intervention") });
+          // Date saisie sur l'operation / l'etape (sous-gammes) : c'est le vrai jour du changement
+          var dEt = /^\d{4}-\d{2}-\d{2}$/.test(String(g.date || "")) ? String(g.date) : (/^\d{4}-\d{2}-\d{2}$/.test(String(g._dateParent || "")) ? String(g._dateParent) : "");
+          var jEt = dEt ? pcJour(dEt) : null;
+          out.push({ key: pc.key, piece: pc.piece, ref: pc.ref, des: pc.des, unite: String(g.unite || "u"), eqKey: eqKey, eqNom: eqNom, date: jEt !== null ? dEt : date, jour: jEt !== null ? jEt : jour, qte: q > 0 ? q : 1, prix: pu > 0 ? pu : 0, interId: it.Id, interTitre: String(it.Title || it.Plan || "Intervention") });
+          });
         });
       });
       return out;
@@ -3422,7 +3488,7 @@
     // Total des sous-lignes d'une gamme : quantite x prix unitaire, et temps saisi (heures)
     function pcCoutGamme(gamme) {
       var pieces = 0, temps = 0;
-      (Array.isArray(gamme) ? gamme : []).forEach(function(g) {
+      gammeEtapesAplaties(gamme).forEach(function(g) {
         if (!g) return;
         var pu = parseFloat(g.prixUnitaire);
         if (pu > 0) { var q = parseFloat(g.quantite); pieces += (q > 0 ? q : 1) * pu; }
@@ -3454,7 +3520,7 @@
       // restantes, leurs pieces comptees dans les consommables a acheter.
       (allInterventions || []).forEach(function(i) {
         if (computeIntervStatus(i) !== "Termine" || !surEq(i)) return;
-        var restantes = (Array.isArray(i.Gamme) ? i.Gamme : []).filter(function(g) { return g && g.label && !g.done; });
+        var restantes = (Array.isArray(i.Gamme) ? i.Gamme : []).filter(function(g) { return g && (g.label || (Array.isArray(g.sous) && g.sous.length)) && !g.done; });
         if (!restantes.length) return;
         travaux.push({
           Equipement: i.Equipement || "",
@@ -3469,8 +3535,12 @@
       travaux.sort(triTravaux);
       // Detail de la ligne : la gamme en clair (1 ligne / etape), sinon le commentaire libre.
       function detailTravaux(i) {
-        var g = Array.isArray(i.Gamme) ? i.Gamme.filter(function(s) { return s && s.label; }) : [];
-        if (g.length > 0) return g.map(function(s) { return "- " + s.label + (s.done ? " (fait)" : ""); }).join("\n");
+        var g = Array.isArray(i.Gamme) ? i.Gamme.filter(function(s) { return s && (s.label || (Array.isArray(s.sous) && s.sous.length)); }) : [];
+        if (g.length > 0) return g.map(function(s) {
+          var lignes = "- " + (s.label || "Etape") + (s.done ? " (fait)" : "");
+          (Array.isArray(s.sous) ? s.sous : []).forEach(function(so) { if (so && so.label) lignes += "\n    . " + so.label + (so.done ? " (fait)" : ""); });
+          return lignes;
+        }).join("\n");
         return String(i.Travaux_Effectues || i.DescriptionProbleme || "").trim();
       }
       var aoa1 = [["Machine", "Intervention", "Type", "Statut", "Date", "Travaux a faire (gamme / commentaire)", "Plan"]];
@@ -3479,10 +3549,11 @@
       });
       var consoAgg = {};
       travaux.forEach(function(i) {
-        (Array.isArray(i.Gamme) ? i.Gamme : []).forEach(function(g) {
+        gammeEtapesAplaties(i.Gamme).forEach(function(g) {
           if (!g) return;
-          // Etape ajoutee a la main et deja cochee : la piece est deja changee, rien a acheter
-          if (g.done && !g.fromPlan) return;
+          // Etape ajoutee a la main (ou operation de sous-gamme) deja cochee : la piece
+          // est deja changee, rien a acheter
+          if (g.done && (!g.fromPlan || g._sous)) return;
           var hasP = g.pieceType || g.pieceRef || g.pieceLabel || g.pieceCategorie;
           if (!hasP) return;
           var isAuto = g.pieceType === "auto-categorie";
@@ -3707,7 +3778,7 @@
     // quantite, prix unitaire et temps, sur UNE ligne compacte. Tout est stocke sur
     // l'etape (pieceType / pieceRef / pieceLabel / quantite / prixUnitaire / tempsH),
     // donc dans le JSON de la gamme : aucune colonne en base.
-    function GammeSousLigne({ item, pieces, onPatch, isMobile, listId }) {
+    function GammeSousLigne({ item, pieces, onPatch, isMobile, listId, sansIcone }) {
       var _txt = useState(null); var txt = _txt[0]; var setTxt = _txt[1];
       // Reference hors catalogue -> "+ Ajouter au stock" : petit formulaire sur place qui cree
       // la piece dans Pieces detachees (ref + prix de la ligne) et y relie aussitot l'etape.
@@ -3831,7 +3902,7 @@
         ajout.erreur ? h("div", { style: { flexBasis: "100%", fontSize: 11, color: "#fda4af" } }, "Creation impossible : " + ajout.erreur) : null,
         h("div", { style: { flexBasis: "100%", fontSize: 10.5, color: "#94a3b8" } }, "Reference et prix (" + (prix > 0 ? fmtNum(prix) + " F" : "non saisi") + ") repris de la ligne. Modifiable ensuite dans Pieces detachees.")) : null;
       return h("div", null, h("div", { style: { display: "flex", alignItems: "center", gap: isMobile ? "4px 5px" : 6, flexWrap: isMobile ? "wrap" : "nowrap", padding: isMobile ? "4px 8px 5px 8px" : "4px 10px 5px 12px", borderTop: "1px dashed rgba(99,102,241,0.30)", background: "rgba(99,102,241,0.05)", fontSize: 11 } },
-        isMobile ? null : h(Icon, { name: "corner-down-right", size: 12, color: "#818cf8", style: { flexShrink: 0, opacity: 0.8 } }),
+        isMobile || sansIcone ? null : h(Icon, { name: "corner-down-right", size: 12, color: "#818cf8", style: { flexShrink: 0, opacity: 0.8 } }),
         // Mobile : les 4 champs tiennent sur une ligne (la police des champs y est
         // imposee a 16px), le total et l'info passent dessous.
         h("label", { title: "Reference de la piece (catalogue ou texte libre)", style: Object.assign({}, boite, isMobile ? { flex: "1 1 70px", minWidth: 60 } : { flex: "0 1 176px", minWidth: 110 }) },
@@ -3849,15 +3920,25 @@
           isMobile ? null : h("span", { style: lib }, "Temps"),
           h(PcChampNum, { value: item.tempsH, placeholder: isMobile ? "Tps" : "", onChange: function(n) { onPatch({ tempsH: n }); }, style: champNum }),
           h("span", { style: suff }, "h")),
+        // Date de realisation (remplie quand on coche, modifiable)
+        h("label", { title: "Date de realisation (se remplit quand on coche)", style: Object.assign({}, boite, { width: isMobile ? 132 : 138 }) },
+          isMobile ? null : h("span", { style: lib }, "Date"),
+          h("input", { key: "d-" + (item.date || ""), type: "date", defaultValue: item.date || "", onChange: function(e) {
+            var v = e.target.value;
+            if (v && !(+v.substring(0, 4) >= 2000 && +v.substring(0, 4) <= 2100)) return;
+            onPatch({ date: v || undefined });
+          }, style: Object.assign({}, champ, { colorScheme: "dark" }) })),
         prix > 0 ? h("span", { title: "Total de la ligne", style: { fontWeight: 700, fontSize: 11.5, whiteSpace: "nowrap", color: "#e2e8f0", flexShrink: 0 } }, "= " + fmtNum(qte * prix) + " F") : null,
         info), panneauAjout);
     }
 
-    function GammeChecklist({ items, onChange, allowAddCustom }) {
+    function GammeChecklist({ items, onChange, allowAddCustom, dateDefaut }) {
       var ctxPieces = useAppData();
       var pieces = (ctxPieces && ctxPieces.pieces) || [];
       var bpGamme = useBreakpoint();
       var listId = useMemo(function() { return "pc-catalogue-" + Math.floor(Math.random() * 1e9); }, []);
+      // Sous-gammes repliees (cle = id de l'etape) ; depliees par defaut
+      var _ouv = useState({}); var ouverts = _ouv[0]; var setOuverts = _ouv[1];
       // Suggestions du champ "Ref" : references du catalogue (une seule liste pour toutes les sous-lignes)
       var optionsCatalogue = useMemo(function() {
         var vus = Object.create(null), out = [];
@@ -3885,6 +3966,35 @@
       function add() {
         onChange(list.concat({ id: newGammeId(), label: "", done: false, fromPlan: false }));
       }
+      function cocher(i, v) { update(i, gammeCocher(list[i], v, dateDefaut)); }
+      function majSous(i, j, patch) { update(i, gammeMajSous(list[i], j, patch, dateDefaut)); }
+      function cleEtape(item, i) { return String(item.id || ("i" + i)); }
+      function ajouterSous(i) {
+        var it = list[i];
+        var patch = { sous: (Array.isArray(it.sous) ? it.sous : []).concat({ id: newGammeId(), label: "", done: false }) };
+        // Une nouvelle operation reste a faire : l'etape n'est plus terminee
+        if (it.done) patch.done = false;
+        update(i, patch);
+        var k = cleEtape(it, i);
+        setOuverts(function(o) { var n = Object.assign({}, o); n[k] = true; return n; });
+      }
+      function retirerSous(i, j) {
+        var it = list[i];
+        var sous = (Array.isArray(it.sous) ? it.sous : []).slice();
+        sous.splice(j, 1);
+        var patch = { sous: sous };
+        // Les operations restantes sont toutes faites : l'etape l'est aussi
+        if (sous.length && sous.every(function(so) { return so && so.done; }) && !it.done) {
+          patch.done = true;
+          if (!it.date) patch.date = gammeDateDuJour(dateDefaut);
+        }
+        update(i, patch);
+      }
+      var mob = bpGamme.isMobile;
+      var styleChev = function(vert) {
+        return { display: "inline-flex", alignItems: "center", gap: 4, padding: "3px 9px 3px 7px", borderRadius: 999, fontSize: 11, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap", flexShrink: 0,
+          background: vert ? "rgba(16,185,129,0.12)" : "rgba(99,102,241,0.12)", border: "1px solid " + (vert ? "rgba(16,185,129,0.35)" : "rgba(129,140,248,0.35)"), color: vert ? "#86efac" : "#a5b4fc" };
+      };
       return h("div", { style: { display: "flex", flexDirection: "column", gap: 6 } },
         list.length === 0 ? h("div", { style: { fontSize: 12, color: "#71717a", fontStyle: "italic", padding: "8px 0" } }, allowAddCustom ? "Aucune etape. Cliquez sur '+ Ajouter une etape' pour en creer." : "Aucune etape definie pour cette intervention") : null,
         list.map(function(item, i) {
@@ -3897,26 +4007,58 @@
             h("span", null, item.pieceType === "piece" ? "📦" : item.pieceType === "consommable" ? "🛢️" : "📄"),
             fmtGammeQty(item.quantite, item.unite) + " " + (item.pieceLabel || item.pieceRef || "?")
           ) : null;
-          // Bloc par etape : la ligne (inchangee) + pour une etape ajoutee a la main,
-          // la sous-ligne reference / quantite / prix / temps.
+          var sous = Array.isArray(item.sous) ? item.sous : [];
+          var nbS = sous.length;
+          var nbSF = sous.filter(function(so) { return so && so.done; }).length;
+          var cle = cleEtape(item, i);
+          var ouvert = ouverts[cle] !== false;
+          var totLigne = nbS ? pcCoutGamme([item]) : null;
+          // Bloc par etape : la ligne + (etape manuelle) la sous-ligne Ref / Qte / Prix /
+          // Temps / Date + la sous-gamme eventuelle (operations)
           return h("div", { key: item.id || i, style: { background: item.done ? "rgba(16, 185, 129, 0.08)" : "rgba(255,255,255,0.03)", border: "1px solid " + (item.done ? "rgba(16, 185, 129, 0.2)" : "rgba(255,255,255,0.06)"), borderRadius: 8, transition: "all 0.15s", overflow: "hidden" } },
             h("div", { style: { display: "flex", gap: 10, alignItems: "center", padding: "6px 10px", flexWrap: "wrap" } },
-              h("input", { type: "checkbox", checked: !!item.done, onChange: function(e) { update(i, { done: e.target.checked }); }, style: { width: 18, height: 18, accentColor: "#818cf8", cursor: "pointer" } }),
+              h("input", { type: "checkbox", checked: !!item.done, onChange: function(e) { cocher(i, e.target.checked); }, style: { width: 18, height: 18, accentColor: "#818cf8", cursor: "pointer" } }),
               fromPlan
                 ? h("span", { style: { flex: 1, fontSize: 13, color: item.done ? "#a1a1aa" : "#fafafa", textDecoration: item.done ? "line-through" : "none" } }, item.label)
                 : h("input", { type: "text", value: item.label || "", onChange: function(e) { update(i, { label: e.target.value }); }, placeholder: "Etape custom", style: { ...inputStyle, flex: 1, fontSize: 13, color: item.done ? "#a1a1aa" : "#fafafa", textDecoration: item.done ? "line-through" : "none" } }),
               fromPlan ? pieceBadge : null,
               fromPlan ? h("span", { title: "Etape heritee du plan", style: { fontSize: 10, fontWeight: 600, color: "#a5b4fc", background: "rgba(99,102,241,0.12)", padding: "2px 8px", borderRadius: 999, border: "1px solid rgba(99,102,241,0.25)", whiteSpace: "nowrap" } }, "PLAN") : null,
+              // Etape du plan faite : sa date de realisation (modifiable)
+              fromPlan && item.done ? h("input", { key: "dp-" + (item.date || ""), type: "date", defaultValue: item.date || "", title: "Date de realisation", onChange: function(e) {
+                var v = e.target.value;
+                if (v && !(+v.substring(0, 4) >= 2000 && +v.substring(0, 4) <= 2100)) return;
+                update(i, { date: v || undefined });
+              }, style: { height: 24, padding: "0 6px", border: "1px solid rgba(255,255,255,0.10)", borderRadius: 6, background: "rgba(0,0,0,0.22)", color: "#e2e8f0", fontSize: 11.5, fontFamily: "inherit", colorScheme: "dark", flexShrink: 0 } }) : null,
+              nbS
+                ? h("button", { type: "button", onClick: function() { setOuverts(function(o) { var n = Object.assign({}, o); n[cle] = !ouvert; return n; }); }, title: ouvert ? "Replier la sous-gamme" : "Deplier la sous-gamme", style: styleChev(nbSF === nbS) },
+                    h(Icon, { name: ouvert ? "chevron-down" : "chevron-right", size: 12 }), "Sous-gamme " + nbSF + "/" + nbS)
+                : h("button", { type: "button", onClick: function() { ajouterSous(i); }, title: "Detailler cette etape en operations (demontage, vidange, refection...)", style: styleChev(false) },
+                    h(Icon, { name: "plus", size: 11 }), "Sous-gamme"),
               !fromPlan ? h("button", { type: "button", onClick: function() { remove(i); }, style: { background: "transparent", border: "none", cursor: "pointer", padding: 4, color: "#f43f5e" }, title: "Retirer" }, h(Icon, { name: "trash-2", size: 14, color: "#f43f5e" })) : null
             ),
-            !fromPlan ? h(GammeSousLigne, { item: item, pieces: pieces, isMobile: bpGamme.isMobile, listId: listId, onPatch: function(patch) { update(i, patch); } }) : null
+            !fromPlan ? h(GammeSousLigne, { item: item, pieces: pieces, isMobile: mob, listId: listId, onPatch: function(patch) { update(i, patch); } }) : null,
+            nbS && ouvert ? h("div", { style: { padding: mob ? "4px 8px 8px 10px" : "4px 10px 10px 30px", borderTop: "1px solid rgba(255,255,255,0.05)", background: "rgba(0,0,0,0.12)" } },
+              h("div", { style: { fontSize: 10, fontWeight: 800, letterSpacing: 0.8, textTransform: "uppercase", color: "#a5b4fc", margin: "6px 0 6px 2px" } }, "Sous-gamme"),
+              sous.map(function(so, j) {
+                return h("div", { key: so.id || j, style: { borderLeft: "2px solid " + (so.done ? "rgba(16,185,129,0.6)" : "rgba(129,140,248,0.35)"), margin: "0 0 6px 4px", paddingLeft: 10 } },
+                  h("div", { style: { display: "flex", gap: 8, alignItems: "center", padding: "4px 0" } },
+                    h("input", { type: "checkbox", checked: !!so.done, onChange: function(e) { majSous(i, j, { done: e.target.checked }); }, style: { width: 17, height: 17, accentColor: "#818cf8", cursor: "pointer", flexShrink: 0 } }),
+                    h("input", { type: "text", value: so.label || "", placeholder: "Operation (demontage, vidange, refection...)", onChange: function(e) { majSous(i, j, { label: e.target.value }); }, style: { ...inputStyle, flex: 1, minWidth: 0, fontSize: 12.5, padding: "5px 8px", color: so.done ? "#a1a1aa" : "#fafafa", textDecoration: so.done ? "line-through" : "none" } }),
+                    h("button", { type: "button", onClick: function() { retirerSous(i, j); }, style: { background: "transparent", border: "none", cursor: "pointer", padding: 4, color: "#f43f5e", flexShrink: 0 }, title: "Retirer l'operation" }, h(Icon, { name: "trash-2", size: 13, color: "#f43f5e" }))),
+                  h("div", { style: { border: "1px dashed rgba(99,102,241,0.22)", borderRadius: 7, overflow: "hidden" } },
+                    h(GammeSousLigne, { item: so, pieces: pieces, isMobile: mob, listId: listId, sansIcone: true, onPatch: function(patch) { majSous(i, j, patch); } })));
+              }),
+              h("button", { type: "button", onClick: function() { ajouterSous(i); }, style: { margin: "2px 0 0 6px", padding: "5px 11px", background: "rgba(99,102,241,0.10)", border: "1px dashed rgba(129,140,248,0.45)", borderRadius: 7, color: "#a5b4fc", cursor: "pointer", fontSize: 11.5, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 5, fontFamily: "inherit" } }, h(Icon, { name: "plus", size: 12, color: "#a5b4fc" }), "Ajouter une operation")) : null,
+            totLigne && (totLigne.pieces > 0 || totLigne.temps > 0) ? h("div", { style: { display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 14, fontSize: 11.5, color: "#94a3b8", padding: "6px 10px 7px", borderTop: "1px dashed rgba(255,255,255,0.08)" } },
+              h("span", null, "Total de l'etape, sous-gamme comprise :"),
+              totLigne.temps > 0 ? h("span", null, "Temps ", h("b", { style: { color: "#fafafa" } }, pcTxtQte(totLigne.temps, "h"))) : null,
+              totLigne.pieces > 0 ? h("span", null, "Pieces ", h("b", { style: { color: "#fafafa" } }, fmtNum(totLigne.pieces) + " F")) : null) : null
           );
         }),
-        list.some(function(it) { return it && !it.fromPlan; }) ? h("datalist", { id: listId }, optionsCatalogue) : null,
+        list.some(function(it) { return it && (!it.fromPlan || (Array.isArray(it.sous) && it.sous.length)); }) ? h("datalist", { id: listId }, optionsCatalogue) : null,
         allowAddCustom ? h("button", { type: "button", onClick: add, style: { alignSelf: "flex-start", marginTop: 6, padding: "6px 12px", background: "rgba(99,102,241,0.10)", border: "1px dashed rgba(129,140,248,0.4)", borderRadius: 8, color: "#a5b4fc", cursor: "pointer", fontSize: 12, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 6 } }, h(Icon, { name: "plus", size: 12, color: "#a5b4fc" }), "Ajouter une etape") : null
       );
     }
-
     function SearchInput({ placeholder, value, onChange }) {
       return h("div", { style: { position: "relative" } },
         h(Icon, { name: "search", size: 14, color: "#a1a1aa", style: { position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)" } }),
@@ -5145,7 +5287,7 @@
             )
           ),
           isAutoFromPlan ? h("div", { style: { fontSize: 11, color: "#a5b4fc", marginBottom: 10, padding: "6px 10px", background: "rgba(99,102,241,0.08)", border: "1px solid rgba(99,102,241,0.2)", borderRadius: 6 } }, h(IconText, { icon: "info", size: 11, color: "#a5b4fc" }, "Etapes 'PLAN' issues du plan \"" + f.Plan + "\" (libelles verrouilles). Vous pouvez cocher l'etat et ajouter des etapes custom.")) : null,
-          h(GammeChecklist, { items: f.Gamme || [], onChange: function(items) { upd("Gamme", items); }, allowAddCustom: true }),
+          h(GammeChecklist, { items: f.Gamme || [], onChange: function(items) { upd("Gamme", items); }, allowAddCustom: true, dateDefaut: f.Date_Intervention }),
           // Pied : total des pieces et du temps saisis sur les sous-lignes des etapes
           (function() {
             var cg = pcCoutGamme(f.Gamme);
@@ -5159,7 +5301,7 @@
         ),
         // ─── Materiel necessaire (info) : references / consommables agreges depuis la gamme ───
         (function() {
-          var gm = Array.isArray(f.Gamme) ? f.Gamme : [];
+          var gm = gammeEtapesAplaties(f.Gamme);
           var agg = {};
           gm.forEach(function(g) {
             if (!g) return;
@@ -19013,7 +19155,7 @@
                   }))),
                   h("tbody", null, pannesVues.map(function(p) {
                     var it = interventionLiee(p.r, p.mach, p.date);
-                    var piecesIt = it && Array.isArray(it.Gamme) ? it.Gamme.filter(function(g) { return g && g.done && (g.pieceRef || g.pieceLabel); }).map(function(g) { return g.pieceLabel || g.pieceRef; }) : [];
+                    var piecesIt = it && Array.isArray(it.Gamme) ? gammeEtapesAplaties(it.Gamme).filter(function(g) { return g && g.done && (g.pieceRef || g.pieceLabel); }).map(function(g) { return g.pieceLabel || g.pieceRef; }) : [];
                     var td = { padding: "8px", borderBottom: "1px solid rgba(255,255,255,0.04)", color: "#cbd5e1", verticalAlign: "top" };
                     return h("tr", { key: p.id },
                       h("td", { style: Object.assign({}, td, { whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }) }, p.date.split("-").reverse().join("/")),
@@ -33074,7 +33216,7 @@
         // s'assure que "Terminee" avec des etapes non cochees est VOULU
         // (inversement, tout coche -> proposition de terminer directement)
         var statutFinal = form.Statut_Intervention || "Planifiee";
-        var gammePropre = (Array.isArray(form.Gamme) ? form.Gamme : []).filter(function(g) { return g && String(g.label || "").trim(); });
+        var gammePropre = (Array.isArray(form.Gamme) ? form.Gamme : []).filter(function(g) { return g && (String(g.label || "").trim() || (Array.isArray(g.sous) && g.sous.length)); });
         var restantes = gammePropre.filter(function(g) { return !g.done; }).length;
         if (statutFinal === "Termine" && restantes > 0) {
           if (!confirm(restantes + " etape(s) de la gamme ne sont pas cochees.\nCreer quand meme l'intervention TERMINEE (la demande passera en traitee) ?")) return;
@@ -33191,7 +33333,7 @@
                 onClick: function() {
                   setForm(function(prev) {
                     var toutFait = (prev.Gamme || []).every(function(g) { return g.done; });
-                    return Object.assign({}, prev, { Gamme: (prev.Gamme || []).map(function(g) { return Object.assign({}, g, { done: !toutFait }); }) });
+                    return Object.assign({}, prev, { Gamme: (prev.Gamme || []).map(function(g) { return Object.assign({}, g, gammeCocher(g, !toutFait, prev.Date_Intervention)); }) });
                   });
                 },
                 style: { padding: "5px 11px", borderRadius: 7, fontSize: 11.5, fontWeight: 700, fontFamily: "inherit", cursor: "pointer", border: "1px solid rgba(34,197,94,0.4)", background: "rgba(34,197,94,0.10)", color: "#86efac", display: "inline-flex", alignItems: "center", gap: 5 } },
@@ -33202,7 +33344,7 @@
             // Meme liste d'etapes que le formulaire d'intervention : case "faite" (le travail
             // est souvent deja realise quand la demande arrive), libelle, et pour chaque etape
             // ajoutee a la main ou par l'IA la sous-ligne reference / quantite / prix / temps.
-            !iaLoad ? h(GammeChecklist, { items: Array.isArray(form.Gamme) ? form.Gamme : [], allowAddCustom: true,
+            !iaLoad ? h(GammeChecklist, { items: Array.isArray(form.Gamme) ? form.Gamme : [], allowAddCustom: true, dateDefaut: form.Date_Intervention,
               onChange: function(items) { setForm(function(prev) { return Object.assign({}, prev, { Gamme: items }); }); } }) : null,
             // Pied : total des pieces et du temps saisis (comme dans le formulaire d'intervention)
             !iaLoad ? (function() {
@@ -45997,11 +46139,11 @@
         if (canAccessPage("interventions")) {
           (ctx.interventions || []).forEach(function(i) {
             var etapes = [];
-            (Array.isArray(i.Gamme) ? i.Gamme : []).forEach(function(g) {
-              var txt = rechTexteGamme([g]);
+            gammeEtapesAplaties(i.Gamme).forEach(function(g) {
+              var txt = rechTexteGamme([Object.assign({}, g, { sous: null })]);
               if (!txt.trim()) return;
               var lib = String(g.label || "").trim(), ref = String(g.pieceRef || "").trim();
-              etapes.push({ n: rechNorm(txt), lib: (lib || String(g.pieceLabel || "").trim() || ref) + (ref && lib.indexOf(ref) < 0 ? " (ref " + ref + ")" : ""), done: !!g.done });
+              etapes.push({ n: rechNorm(txt), lib: (g._sous && g._parentLabel ? g._parentLabel + " > " : "") + (lib || String(g.pieceLabel || "").trim() || ref) + (ref && lib.indexOf(ref) < 0 ? " (ref " + ref + ")" : ""), done: !!g.done });
             });
             var base = (i.Title || "") + " " + (i.Equipement || "") + " " + (i.Technicien || "") + " " + (i.Type || "") + " " + (i.Plan || "") + " " + (i.Statut_Intervention || "");
             var comm = String(i.Travaux_Effectues || "") + " " + String(i.DescriptionProbleme || "");
