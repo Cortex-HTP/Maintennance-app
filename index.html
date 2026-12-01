@@ -789,8 +789,80 @@
       }
       return false;
     }
+    // ── ATTENTES JOURNALIERES (2026-12-01) ──
+    // Activites cochees dans Administration > Activites facturables >
+    // « Attente journaliere facturable » (parametres rf_activites_journalieres) :
+    // facturees AU JOUR au prix journalier du chantier (chantiers.prix_journalier),
+    // 1 jour par machine et par jour quelle que soit la duree. Elles ne sont
+    // jamais facturees a l'heure. Miroir de buildSnapshot (APP Employes).
+    function journSetDepuisParametres(parametres) {
+      var set = {};
+      (parametres || []).forEach(function(p) {
+        if (p && p.categorie === "rf_activites_journalieres" && p.valeur) set[String(p.valeur).toUpperCase().trim()] = true;
+      });
+      return set;
+    }
+    // Prix journalier d'un rapport : chantier_id (SON prix fait foi, meme 0),
+    // sinon site exact (chantier le plus recent a prix > 0), sinon meilleur
+    // recoupement de libelle (meme regle que le prix attente).
+    function indexPrixJournalier(chantiers) {
+      var parCh = {}, parSite = {};
+      (chantiers || []).forEach(function(c) {
+        var pj = parseFloat(c.prixJournalier) || 0;
+        parCh[String(c.id)] = pj;
+        if (c.site && pj > 0) {
+          var sk = String(c.site).toUpperCase().trim();
+          if (!parSite[sk] || (c.dateDebut || "") > (parSite[sk].dateDebut || "")) parSite[sk] = { prix: pj, dateDebut: c.dateDebut || "" };
+        }
+      });
+      return { parCh: parCh, parSite: parSite };
+    }
+    function prixJournalierRapport(idx, r) {
+      if (!idx || !r) return 0;
+      if (r.chantier_id != null && idx.parCh[String(r.chantier_id)] != null) return idx.parCh[String(r.chantier_id)];
+      if (!r.lieu) return 0;
+      var lk = String(r.lieu).toUpperCase().trim();
+      if (idx.parSite[lk]) return idx.parSite[lk].prix;
+      var best = 0, bestLen = 0;
+      Object.keys(idx.parSite).forEach(function(sk) {
+        if (sk.indexOf(lk) >= 0 || lk.indexOf(sk) >= 0) { var ml = Math.min(sk.length, lk.length); if (ml > bestLen) { best = idx.parSite[sk].prix; bestLen = ml; } }
+      });
+      return best;
+    }
+    // Cle "machine-jour" d'un rapport (un seul jour facture par machine et par jour)
+    function cleJourMachine(r) {
+      return (r.chantier_id != null ? "c" + r.chantier_id : "l" + String(r.lieu || "").toUpperCase().trim()) + "|" +
+        String(r.date_rapport || "").substring(0, 10) + "|" +
+        (r.sondeuse_code ? String(r.sondeuse_code).toUpperCase().trim() : "#" + r.id);
+    }
+    // Le rapport porte-t-il une attente journaliere (duree > 0, pas exclue) ?
+    function rapportAAttenteJournaliere(r, journSet, dur) {
+      return (Array.isArray(r && r.activites) ? r.activites : []).some(function(a) {
+        var libU = String(a && a.libelle || "").toUpperCase().trim();
+        return !!journSet[libU] && !(a && a.facturable === false) && dur(a && a.debut, a && a.fin) > 0;
+      });
+    }
+    // CA des activites facturables d'UN rapport : heures x prix horaire (regle
+    // horaire de l'appelant, inchangee) + attente journaliere au prix du jour.
+    // joursVus : objet partage par l'appelant pour ne compter qu'un jour par
+    // machine et par jour sur plusieurs rapports. dur(debut, fin) en minutes.
+    function caActivitesRapport(r, journSet, estFactHoraire, prixHoraire, prixJour, joursVus, dur) {
+      var ca = 0;
+      (Array.isArray(r && r.activites) ? r.activites : []).forEach(function(a) {
+        var libU = String(a && a.libelle || "").toUpperCase().trim();
+        if (journSet[libU]) return;
+        if (!estFactHoraire(a, libU)) return;
+        var p = prixHoraire(libU);
+        if (p > 0) ca += (dur(a.debut, a.fin) / 60) * p;
+      });
+      if (prixJour > 0 && rapportAAttenteJournaliere(r, journSet, dur)) {
+        var cle = cleJourMachine(r);
+        if (!joursVus || !joursVus[cle]) { if (joursVus) joursVus[cle] = true; ca += prixJour; }
+      }
+      return ca;
+    }
     function chantierFromDb(r) {
-      return { id: r.id, titre: r.titre || "", client: r.client || "", emailContact: r.email_contact || "", jourCloture: r.jour_cloture_facturation != null ? parseInt(r.jour_cloture_facturation) : 25, dateDebut: r.date_debut || "", dateFin: r.date_fin || "", metrage: r.metrage || 0, prixMetre: r.prix_metre || 0, prixAttente: r.prix_attente || 0, prixDeplacement: r.prix_deplacement || 0, pdepEnBase: r.prix_deplacement !== undefined, prixMetreParType: r.prix_metre_par_type || {}, pmtEnBase: !!(r.prix_metre_par_type && Object.keys(r.prix_metre_par_type).length), depensesPrevues: r.depenses_prevues || 0, statut: r.statut || "A venir", site: r.site || "", latitude: r.latitude != null ? parseFloat(r.latitude) : null, longitude: r.longitude != null ? parseFloat(r.longitude) : null, carburantClient: r.carburant_client === true, imputationClient: r.imputation_client === true, impEnBase: r.imputation_client !== undefined, periodes: Array.isArray(r.periodes) ? r.periodes : [], periodesEnBase: r.periodes !== undefined };
+      return { id: r.id, titre: r.titre || "", client: r.client || "", emailContact: r.email_contact || "", jourCloture: r.jour_cloture_facturation != null ? parseInt(r.jour_cloture_facturation) : 25, dateDebut: r.date_debut || "", dateFin: r.date_fin || "", metrage: r.metrage || 0, prixMetre: r.prix_metre || 0, prixAttente: r.prix_attente || 0, prixDeplacement: r.prix_deplacement || 0, pdepEnBase: r.prix_deplacement !== undefined, prixJournalier: r.prix_journalier || 0, pjourEnBase: r.prix_journalier !== undefined, prixMetreParType: r.prix_metre_par_type || {}, pmtEnBase: !!(r.prix_metre_par_type && Object.keys(r.prix_metre_par_type).length), depensesPrevues: r.depenses_prevues || 0, statut: r.statut || "A venir", site: r.site || "", latitude: r.latitude != null ? parseFloat(r.latitude) : null, longitude: r.longitude != null ? parseFloat(r.longitude) : null, carburantClient: r.carburant_client === true, imputationClient: r.imputation_client === true, impEnBase: r.imputation_client !== undefined, periodes: Array.isArray(r.periodes) ? r.periodes : [], periodesEnBase: r.periodes !== undefined };
     }
     function chantierToDb(c) {
       var lat = c.latitude !== "" && c.latitude !== null && c.latitude !== undefined ? parseFloat(c.latitude) : null;
@@ -806,6 +878,9 @@
       // que si un prix est saisi ou si elle existait deja en base (tant que
       // sql_prix_deplacement.sql n'est pas joue, la sauvegarde doit passer).
       if ((parseInt(c.prixDeplacement) || 0) > 0 || c.pdepEnBase === true) ret.prix_deplacement = parseInt(c.prixDeplacement) || 0;
+      // Meme prudence pour le prix journalier (tant que sql_prix_journalier.sql
+      // n'est pas joue, la sauvegarde d'un chantier sans prix journalier passe)
+      if ((parseInt(c.prixJournalier) || 0) > 0 || c.pjourEnBase === true) ret.prix_journalier = parseInt(c.prixJournalier) || 0;
       // Meme prudence PGRST204 pour le drapeau imputation client : n'envoie la
       // colonne que si elle est cochee ou existait deja en base (tant que
       // sql_imputation_client.sql n'est pas joue, la sauvegarde doit passer).
@@ -10012,7 +10087,7 @@
     // L'etat "facturable" est materialise par la presence d'une entree dans la
     // categorie rf_activites_facturables (valeur = libelle).
     function ActivitesFacturablesEditor() {
-      const { parametres, addParametre, deleteParametre } = useAppData();
+      const { parametres, addParametre, deleteParametre, dbChantiers } = useAppData();
       // Activites toujours triees A-Z (coherent avec la page Parametres)
       const activites = parametres.filter(function(p) { return p.categorie === "rf_types_activite"; }).sort(function(a, b) {
         return String(a.valeur || "").localeCompare(String(b.valeur || ""), "fr", { sensitivity: "base" });
@@ -10020,21 +10095,50 @@
       const facturables = parametres.filter(function(p) { return p.categorie === "rf_activites_facturables"; });
       const facturableMap = {};
       facturables.forEach(function(p) { facturableMap[p.valeur] = p; });
+      // Attentes JOURNALIERES (2026-12-01) : facturees au jour (prix journalier du chantier)
+      const journalieres = parametres.filter(function(p) { return p.categorie === "rf_activites_journalieres"; });
+      const journMap = {};
+      journalieres.forEach(function(p) { journMap[p.valeur] = p; });
       const [saving, setSaving] = useState(false);
+      const [toutesJ, setToutesJ] = useState(false);
 
-      async function toggle(libelle) {
+      // Une activite est facturee SOIT a l'heure SOIT au jour : la cocher dans
+      // une liste la retire de l'autre.
+      async function toggle(libelle, cat) {
         if (saving) return;
+        var catC = cat || "rf_activites_facturables";
+        var mapC = catC === "rf_activites_journalieres" ? journMap : facturableMap;
+        var mapA = catC === "rf_activites_journalieres" ? facturableMap : journMap;
         setSaving(true);
         try {
-          const existing = facturableMap[libelle];
+          const existing = mapC[libelle];
           if (existing) {
             await deleteParametre(existing.id);
           } else {
-            await addParametre("rf_activites_facturables", libelle, 0);
+            await addParametre(catC, libelle, 0);
+            if (mapA[libelle]) await deleteParametre(mapA[libelle].id);
           }
         } catch (err) { /* toast deja affiche */ }
         finally { setSaving(false); }
       }
+      var activitesJ = activites.filter(function(p) { return toutesJ || String(p.valeur || "").toUpperCase().indexOf("ATTENTE") >= 0 || !!journMap[p.valeur]; });
+      // Verrou de mise en service (audit 2026-12-02) : tant que la facture Cortex
+      // ne sait pas lire les jours (SQL + edge), cocher ici retirerait ces heures
+      // de la facture SANS ajouter la ligne au jour. Deverrouille une fois pour
+      // toutes par Tomy (parametre rf_journalier_actif), ou deja en usage.
+      var journActif = journalieres.length > 0 || parametres.some(function(p) { return p.categorie === "rf_journalier_actif"; });
+      async function activerJournalier() {
+        if (saving) return;
+        if (!confirm("Confirmer que les 3 etapes sont faites ?\n\n1. SQL sql_prix_journalier.sql sur la base WALLIS-LABEL\n2. SQL patch_prix_journalier.sql sur la base CORTEX (prod)\n3. Edge facturation-pull-validations redeployee\n\nSinon les jours coches ne seraient jamais factures.")) return;
+        setSaving(true);
+        try { await addParametre("rf_journalier_actif", "1", 0); } catch (err) { /* toast deja affiche */ }
+        finally { setSaving(false); }
+      }
+      // Chantiers en cours / a venir SANS prix journalier : leurs attentes au jour
+      // sortiraient a 0 F (ligne visible) — a saisir sur la fiche chantier.
+      var chSansPrixJ = journalieres.length === 0 ? [] : (dbChantiers || []).filter(function(c) {
+        return c && c.statut !== "Termine" && !((parseFloat(c.prixJournalier) || 0) > 0);
+      }).map(function(c) { return c.titre || c.site || ("#" + c.id); });
 
       if (activites.length === 0) {
         return h("p", { style: { textAlign: "center", color: "#71717a", padding: 20 } }, "Aucun type d'activite. Ajoute des activites dans 'Types d'activite' d'abord.");
@@ -10048,13 +10152,44 @@
         h("div", { style: { display: "flex", flexDirection: "column", gap: 6 } },
           activites.map(function(p) {
             const isFact = !!facturableMap[p.valeur];
+            const isJour = !!journMap[p.valeur];
             return h("label", { key: p.id, style: { display: "flex", alignItems: "center", gap: 12, padding: "10px 14px", background: isFact ? "rgba(34,197,94,0.10)" : "rgba(255,255,255,0.04)", border: "1px solid " + (isFact ? "rgba(34,197,94,0.30)" : "rgba(255,255,255,0.06)"), borderRadius: 8, cursor: saving ? "wait" : "pointer", transition: "background 0.1s" } },
-              h("input", { type: "checkbox", checked: isFact, disabled: saving, onChange: function() { toggle(p.valeur); }, style: { width: 18, height: 18, cursor: saving ? "wait" : "pointer" } }),
+              h("input", { type: "checkbox", checked: isFact, disabled: saving, onChange: function() { toggle(p.valeur, "rf_activites_facturables"); }, style: { width: 18, height: 18, cursor: saving ? "wait" : "pointer" } }),
               h("span", { style: { flex: 1, fontWeight: 600, fontSize: 14 } }, p.valeur),
-              isFact ? h("span", { style: { padding: "3px 10px", background: "rgba(34,197,94,0.20)", color: "#86efac", border: "1px solid rgba(34,197,94,0.40)", borderRadius: 999, fontSize: 11, fontWeight: 700 } }, "FACTURABLE") : null
+              isFact ? h("span", { style: { padding: "3px 10px", background: "rgba(34,197,94,0.20)", color: "#86efac", border: "1px solid rgba(34,197,94,0.40)", borderRadius: 999, fontSize: 11, fontWeight: 700 } }, "FACTURABLE") : null,
+              isJour ? h("span", { style: { padding: "3px 10px", background: "rgba(245,158,11,0.14)", color: "#fcd34d", border: "1px solid rgba(245,158,11,0.40)", borderRadius: 999, fontSize: 11, fontWeight: 700 } }, "AU JOUR") : null
             );
           })
-        )
+        ),
+        // ── 2e liste : Attente journaliere facturable (facturee au jour) ──
+        h("div", { style: { margin: "26px 0 10px", fontSize: 15, fontWeight: 700, color: "#e5e7eb" } }, "Attente journaliere facturable"),
+        h("div", { style: { padding: 12, background: "rgba(245,158,11,0.08)", border: "1px solid rgba(245,158,11,0.25)", borderRadius: 8, marginBottom: 12, fontSize: 12, color: "#fde68a", display: "flex", gap: 8, alignItems: "flex-start" } },
+          h(Icon, { name: "calendar-days", size: 14, color: "#fde68a" }),
+          h("span", null, "Coche les attentes facturees AU JOUR : 1 jour par machine et par jour, quelle que soit la duree, au Prix journalier de la fiche chantier. Une activite cochee ici n'est plus facturee a l'heure (elle est retiree de la liste du dessus).")
+        ),
+        !journActif ? h("div", { style: { padding: 12, background: "rgba(244,63,94,0.08)", border: "1px solid rgba(244,63,94,0.35)", borderRadius: 8, marginBottom: 12, fontSize: 12.5, color: "#fecdd3" } },
+          h("div", { style: { fontWeight: 800, marginBottom: 6 } }, "Liste verrouillee : a activer UNE fois, apres la mise a jour de la facturation"),
+          h("div", null, "1. SQL sql_prix_journalier.sql sur la base WALLIS-LABEL"),
+          h("div", null, "2. SQL patch_prix_journalier.sql sur la base CORTEX (staging puis prod)"),
+          h("div", null, "3. Edge facturation-pull-validations redeployee"),
+          h("div", { style: { marginTop: 6, color: "#fda4af" } }, "Cocher avant ces etapes retirerait ces heures des factures sans ajouter les jours."),
+          h("button", { type: "button", disabled: saving, onClick: activerJournalier, style: { marginTop: 10, padding: "6px 12px", borderRadius: 8, border: "1px solid rgba(245,158,11,0.45)", background: "rgba(245,158,11,0.15)", color: "#fde68a", fontWeight: 700, fontSize: 12, cursor: saving ? "wait" : "pointer" } }, "C'est fait : activer la liste")
+        ) : null,
+        chSansPrixJ.length ? h("div", { style: { padding: 10, background: "rgba(245,158,11,0.06)", border: "1px dashed rgba(245,158,11,0.40)", borderRadius: 8, marginBottom: 12, fontSize: 12, color: "#fde68a" } },
+          "Chantiers en cours sans Prix journalier (leurs attentes au jour sortiront a 0 F) : " + chSansPrixJ.join(", ")) : null,
+        h("div", { style: { display: "flex", flexDirection: "column", gap: 6 } },
+          activitesJ.length === 0 ? h("p", { style: { color: "#71717a", fontSize: 12.5, margin: "4px 0" } }, "Aucune activite contenant ATTENTE.") : null,
+          activitesJ.map(function(p) {
+            const isJ = !!journMap[p.valeur];
+            return h("label", { key: "j-" + p.id, style: { display: "flex", alignItems: "center", gap: 12, padding: "10px 14px", background: isJ ? "rgba(245,158,11,0.10)" : "rgba(255,255,255,0.04)", border: "1px solid " + (isJ ? "rgba(245,158,11,0.32)" : "rgba(255,255,255,0.06)"), borderRadius: 8, cursor: saving ? "wait" : "pointer", transition: "background 0.1s" } },
+              h("input", { type: "checkbox", checked: isJ, disabled: saving || !journActif, onChange: function() { if (journActif) toggle(p.valeur, "rf_activites_journalieres"); }, style: { width: 18, height: 18, cursor: saving ? "wait" : (journActif ? "pointer" : "not-allowed") } }),
+              h("span", { style: { flex: 1, fontWeight: 600, fontSize: 14 } }, p.valeur),
+              isJ ? h("span", { style: { padding: "3px 10px", background: "rgba(245,158,11,0.20)", color: "#fcd34d", border: "1px solid rgba(245,158,11,0.45)", borderRadius: 999, fontSize: 11, fontWeight: 700 } }, "FACTURABLE AU JOUR") : null
+            );
+          })
+        ),
+        h("button", { type: "button", onClick: function() { setToutesJ(!toutesJ); }, style: { marginTop: 8, background: "transparent", border: "none", color: "#a5b4fc", cursor: "pointer", fontSize: 12, fontWeight: 700, padding: 0 } },
+          toutesJ ? "Afficher seulement les attentes" : "Afficher toutes les activites")
       );
     }
 
@@ -13542,7 +13677,7 @@
       };
 
       // ── CRUD Chantiers ──
-      var openNewChant = function() { setEditing({ _type: "chant", id: null, titre: "", client: "", emailContact: "", jourCloture: 25, dateDebut: formatDateISO(new Date()), dateFin: formatDateISO(addMonthsFnLocal(new Date(), 3)), metrage: 0, prixMetre: 0, prixAttente: 0, prixDeplacement: 0, depensesPrevues: 0, statut: "A venir", site: "", latitude: null, longitude: null, carburantClient: false }); setShowModal(true); };
+      var openNewChant = function() { setEditing({ _type: "chant", id: null, titre: "", client: "", emailContact: "", jourCloture: 25, dateDebut: formatDateISO(new Date()), dateFin: formatDateISO(addMonthsFnLocal(new Date(), 3)), metrage: 0, prixMetre: 0, prixAttente: 0, prixDeplacement: 0, prixJournalier: 0, depensesPrevues: 0, statut: "A venir", site: "", latitude: null, longitude: null, carburantClient: false }); setShowModal(true); };
       var openEditChant = function(c) { setEditing(Object.assign({}, c, { _type: "chant" })); setShowModal(true); };
       var saveChant = function(f) {
         var siteName = f.newSite ? f.newSite.trim() : f.site;
@@ -15753,7 +15888,8 @@
               h(FormField, { label: "Metrage (m)" }, h("input", { type: "number", style: inputStyle, value: f.metrage, onChange: function(e) { upd("metrage", parseInt(e.target.value) || 0); } })),
               h(FormField, { label: "Prix au metre (XPF)" }, h("input", { type: "number", style: inputStyle, value: f.prixMetre, onChange: function(e) { upd("prixMetre", parseInt(e.target.value) || 0); } })),
               h(FormField, { label: "Prix attente (XPF/h)" }, h("input", { type: "number", style: inputStyle, value: f.prixAttente || 0, onChange: function(e) { upd("prixAttente", parseInt(e.target.value) || 0); } })),
-              h(FormField, { label: "Prix deplacement (XPF/h)" }, h("input", { type: "number", style: inputStyle, value: f.prixDeplacement || 0, onChange: function(e) { upd("prixDeplacement", parseInt(e.target.value) || 0); }, title: "Prix horaire de l'activite DEPLACEMENT (facturable). 0 = facturee au prix attente comme avant." }))
+              h(FormField, { label: "Prix deplacement (XPF/h)" }, h("input", { type: "number", style: inputStyle, value: f.prixDeplacement || 0, onChange: function(e) { upd("prixDeplacement", parseInt(e.target.value) || 0); }, title: "Prix horaire de l'activite DEPLACEMENT (facturable). 0 = facturee au prix attente comme avant." })),
+              h(FormField, { label: "Prix journalier (XPF/jour)" }, h("input", { type: "number", style: inputStyle, value: f.prixJournalier || 0, onChange: function(e) { upd("prixJournalier", parseInt(e.target.value) || 0); }, title: "Prix par jour des attentes journalieres (Administration > Activites facturables > Attente journaliere facturable) : 1 jour par machine et par jour, quelle que soit la duree." }))
             ),
             champPrixParType(f, upd),
             champCarburantClient(f, upd),
@@ -17878,6 +18014,10 @@
       }
       var facturablesActSet = {};
       (parametres || []).forEach(function(p) { if (p && p.categorie === "rf_activites_facturables" && p.valeur) facturablesActSet[String(p.valeur).toUpperCase().trim()] = true; });
+      // Attentes JOURNALIERES (2026-12-01) : au jour, prix journalier du chantier
+      var journSetCA = journSetDepuisParametres(parametres);
+      var idxPrixJourCA = indexPrixJournalier(dbChantiers);
+      var lookupPrixJournalier = function(r) { return prixJournalierRapport(idxPrixJourCA, r); };
 
       // ── Detail par sondeuse (sondeusesMap) ──
       var sondeusesMap = {};
@@ -17887,6 +18027,7 @@
       (ctx.dbChantiers || []).forEach(function(c) {
         if (c && c.carburantClient === true && c.id != null) carbClientChantiers[String(c.id)] = true;
       });
+      var joursVusSondA = {};
       filtered.forEach(function(r) {
         var code = r.sondeuse_code || "—";
         var carbClientRapport = r.chantier_id != null && carbClientChantiers[String(r.chantier_id)] === true;
@@ -17909,12 +18050,9 @@
           if (activiteMatch(a.libelle, "FORATION")) {
             sondeusesMap[code].minutesForation += durBtw(a.debut, a.fin);
           }
-          var libU = String(a && a.libelle || "").toUpperCase().trim();
-          if (facturablesActSet[libU]) {
-            var paR = lookupPrixActivite(r, libU);
-            if (paR > 0) sondeusesMap[code].caFacturationActivites += (durBtw(a.debut, a.fin) / 60) * paR;
-          }
         });
+        // CA activites : heures x prix horaire ; attentes journalieres au jour
+        sondeusesMap[code].caFacturationActivites += caActivitesRapport(r, journSetCA, function(a, libU) { return !!facturablesActSet[libU]; }, function(libU) { return lookupPrixActivite(r, libU); }, lookupPrixJournalier(r), joursVusSondA, durBtw);
         var consos = Array.isArray(r.consommables_perdus) ? r.consommables_perdus : [];
         consos.forEach(function(c) {
           var qty = parseFloat(c.qty != null ? c.qty : (c.quantite != null ? c.quantite : (c.qte || 0))) || 0;
@@ -18807,7 +18945,8 @@
     function libellesFacturablesArret(parametres) {
       var set = {};
       (parametres || []).forEach(function(p) {
-        if (p && p.categorie === "rf_activites_facturables" && p.valeur) set[String(p.valeur).toUpperCase().trim()] = true;
+        // Attentes journalieres (facturees au jour) : facturables elles aussi
+        if (p && (p.categorie === "rf_activites_facturables" || p.categorie === "rf_activites_journalieres") && p.valeur) set[String(p.valeur).toUpperCase().trim()] = true;
       });
       return set;
     }
@@ -19734,7 +19873,7 @@
 
       // CRUD handlers
       var openNewChantier = function() {
-        setEditing({ id: null, titre: "", client: "", emailContact: "", jourCloture: 25, dateDebut: formatDateISOAv(new Date()), dateFin: formatDateISOAv(addMonthsAv(new Date(), 3)), metrage: 0, prixMetre: 0, prixAttente: 0, prixDeplacement: 0, depensesPrevues: 0, statut: "A venir", site: "", latitude: null, longitude: null, carburantClient: false });
+        setEditing({ id: null, titre: "", client: "", emailContact: "", jourCloture: 25, dateDebut: formatDateISOAv(new Date()), dateFin: formatDateISOAv(addMonthsAv(new Date(), 3)), metrage: 0, prixMetre: 0, prixAttente: 0, prixDeplacement: 0, prixJournalier: 0, depensesPrevues: 0, statut: "A venir", site: "", latitude: null, longitude: null, carburantClient: false });
         setShowModal(true);
       };
       var openEditChantier = function(c) {
@@ -20265,7 +20404,8 @@
               h(FormField, { label: "Prix/m (XPF)" }, h("input", { type: "number", style: inputStyle, value: f.prixMetre, onChange: function(e) { upd("prixMetre", parseInt(e.target.value) || 0); } })),
               h(FormField, { label: "Depenses prevues" }, h("input", { type: "number", style: inputStyle, value: f.depensesPrevues, onChange: function(e) { upd("depensesPrevues", parseInt(e.target.value) || 0); } })),
               h(FormField, { label: "Prix attente (XPF/h)" }, h("input", { type: "number", style: inputStyle, value: f.prixAttente || 0, onChange: function(e) { upd("prixAttente", parseInt(e.target.value) || 0); } })),
-              h(FormField, { label: "Prix deplacement (XPF/h)" }, h("input", { type: "number", style: inputStyle, value: f.prixDeplacement || 0, onChange: function(e) { upd("prixDeplacement", parseInt(e.target.value) || 0); }, title: "Prix horaire de l'activite DEPLACEMENT (facturable). 0 = facturee au prix attente comme avant." }))
+              h(FormField, { label: "Prix deplacement (XPF/h)" }, h("input", { type: "number", style: inputStyle, value: f.prixDeplacement || 0, onChange: function(e) { upd("prixDeplacement", parseInt(e.target.value) || 0); }, title: "Prix horaire de l'activite DEPLACEMENT (facturable). 0 = facturee au prix attente comme avant." })),
+              h(FormField, { label: "Prix journalier (XPF/jour)" }, h("input", { type: "number", style: inputStyle, value: f.prixJournalier || 0, onChange: function(e) { upd("prixJournalier", parseInt(e.target.value) || 0); }, title: "Prix par jour des attentes journalieres (Administration > Activites facturables > Attente journaliere facturable) : 1 jour par machine et par jour, quelle que soit la duree." }))
             ),
             champPrixParType(f, upd),
             champCarburantClient(f, upd),
@@ -20841,7 +20981,8 @@
                     // attentes facturable vs non facturable selon le libelle.
                     var factLibellesSet = {};
                     (ctxAv.parametres || []).forEach(function(p) {
-                      if (p && p.categorie === "rf_activites_facturables" && p.valeur) {
+                      // + attentes journalieres (facturees au jour) : facturables aussi
+                      if (p && (p.categorie === "rf_activites_facturables" || p.categorie === "rf_activites_journalieres") && p.valeur) {
                         factLibellesSet[String(p.valeur).toUpperCase().trim()] = true;
                       }
                     });
@@ -28919,6 +29060,10 @@
       }
       var facturablesActSet = {};
       (parametres || []).forEach(function(p) { if (p && p.categorie === "rf_activites_facturables" && p.valeur) facturablesActSet[String(p.valeur).toUpperCase().trim()] = true; });
+      // Attentes JOURNALIERES (2026-12-01) : au jour, prix journalier du chantier
+      var journSetCA = journSetDepuisParametres(parametres);
+      var idxPrixJourCA = indexPrixJournalier(dbChantiers);
+      var lookupPrixJournalier = function(r) { return prixJournalierRapport(idxPrixJourCA, r); };
 
       // CA facturation activites YTD : parcourt TOUS les rapports de l'annee en cours
       // (independant des filtres periode/chantier/sondeuse) pour etre coherent avec caYTD
@@ -28928,6 +29073,7 @@
       // CA activites de la PERIODE affichee (memes filtres periode + chantier
       // que caPeriode) : entre dans les KPI "CA" et "CA projete" du haut.
       var caFactPeriode = 0;
+      var joursVusYtd = {};
       (rapports || []).forEach(function(r) {
         if (!r.date_rapport) return;
         var dR = new Date(r.date_rapport);
@@ -28935,19 +29081,13 @@
         var passChFact = (chantierF === "all" || (r.chantier_id != null && String(r.chantier_id) === String(chantierF)));
         var dansPeriodeF = passChFact && !(periodStart && dR < periodStart) && !(periodEnd && dR > periodEnd);
         if (!dansYtdF && !dansPeriodeF) return;
-        var actsYtd = Array.isArray(r.activites) ? r.activites : [];
-        actsYtd.forEach(function(a) {
-          var libU = String(a && a.libelle || "").toUpperCase().trim();
-          // Regle unique : drapeau explicite a.facturable prioritaire sur la liste
-          var estFactA = (a && a.facturable === true) || ((!a || a.facturable !== false) && facturablesActSet[libU]);
-          if (!estFactA) return;
-          var paY = lookupPrixActivite(r, libU);
-          if (paY > 0) {
-            var caActA = (durBtw(a.debut, a.fin) / 60) * paY;
-            if (dansYtdF) caFactYTD += caActA;
-            if (dansPeriodeF) caFactPeriode += caActA;
-          }
-        });
+        // Regle unique : drapeau explicite a.facturable prioritaire sur la liste ;
+        // attentes journalieres au jour (1 par machine et par jour)
+        var caActA = caActivitesRapport(r, journSetCA, function(a, libU) { return (a && a.facturable === true) || ((!a || a.facturable !== false) && !!facturablesActSet[libU]); }, function(libU) { return lookupPrixActivite(r, libU); }, lookupPrixJournalier(r), joursVusYtd, durBtw);
+        if (caActA > 0) {
+          if (dansYtdF) caFactYTD += caActA;
+          if (dansPeriodeF) caFactPeriode += caActA;
+        }
       });
       // CA ACTIVITES annuel projete (attentes, deplacements...) : elles n'existent
       // que sur chantier -> realise + ratio activites/metrage de l'annee x CA
@@ -28964,6 +29104,7 @@
       (ctx.dbChantiers || []).forEach(function(c) {
         if (c && c.carburantClient === true && c.id != null) carbClientChantiersStat[String(c.id)] = true;
       });
+      var joursVusSondS = {};
       filtered.forEach(function(r) {
         var code = r.sondeuse_code || "—";
         var carbClientRapportStat = r.chantier_id != null && carbClientChantiersStat[String(r.chantier_id)] === true;
@@ -28989,14 +29130,10 @@
           if (activiteMatch(a.libelle, "FORATION")) {
             sondeusesMap[code].minutesForation += durBtw(a.debut, a.fin);
           }
-          // CA facturation activites : prix/h du chantier (prix_attente) x heures,
-          // uniquement pour les activites facturables (rf_activites_facturables).
-          var libU = String(a && a.libelle || "").toUpperCase().trim();
-          if (facturablesActSet[libU]) {
-            var paR2 = lookupPrixActivite(r, libU);
-            if (paR2 > 0) sondeusesMap[code].caFacturationActivites += (durBtw(a.debut, a.fin) / 60) * paR2;
-          }
         });
+        // CA facturation activites : prix/h du chantier x heures pour les activites
+        // facturables (rf_activites_facturables) ; attentes journalieres au jour.
+        sondeusesMap[code].caFacturationActivites += caActivitesRapport(r, journSetCA, function(a, libU) { return !!facturablesActSet[libU]; }, function(libU) { return lookupPrixActivite(r, libU); }, lookupPrixJournalier(r), joursVusSondS, durBtw);
         var consos = Array.isArray(r.consommables_perdus) ? r.consommables_perdus : [];
         consos.forEach(function(c) {
           var qty = parseFloat(c.qty != null ? c.qty : (c.quantite != null ? c.quantite : (c.qte || 0))) || 0;
@@ -30627,6 +30764,7 @@
             var caRapParChMois = moisChVides(), caAvParChMois = moisChVides(), caRealParChMois = moisChVides();
             var caChantiersRapportsParMois = new Array(12).fill(0);
             var caActivitesRealiseParMois = new Array(12).fill(0);
+            var joursVusTreso = {};
             // Metrage REEL par mois (pour le cout variable au metre de la vue n+1)
             var metRapportsParMois = new Array(12).fill(0);
             var metAvancementParMois = new Array(12).fill(0);
@@ -30642,13 +30780,7 @@
               if (mR > 0 && prixR > 0) caChantiersRapportsParMois[moisR] += mR * prixR;
               if (mR > 0 && prixR > 0) ajoutChTr(caRapParChMois, moisR, nomRapportTr(r), mR * prixR);
               // CA facturation activites (attentes/deplacements tarifes >= duree_min)
-              var actsR = Array.isArray(r.activites) ? r.activites : [];
-              actsR.forEach(function(a) {
-                var libU = String(a && a.libelle || "").toUpperCase().trim();
-                if (!facturablesActSet[libU]) return;
-                var paM = lookupPrixActivite(r, libU);
-                if (paM > 0) caActivitesRealiseParMois[moisR] += (durBtw(a.debut, a.fin) / 60) * paM;
-              });
+              caActivitesRealiseParMois[moisR] += caActivitesRapport(r, journSetCA, function(a, libU) { return !!facturablesActSet[libU]; }, function(libU) { return lookupPrixActivite(r, libU); }, lookupPrixJournalier(r), joursVusTreso, durBtw);
             });
             // Source B : Avancement (releves journaliers + saisies manuelles) -> CA metrage.
             // Certains mois (ex: avril/mai) ont du metrage saisi dans Avancement sans rapport
@@ -36426,6 +36558,7 @@
           if (p.categorie === "rf_activites_facturables") facturablesP[String(p.valeur).toUpperCase()] = true;
         });
         var isFactP = function(lib) { return !!facturablesP[String(lib || "").toUpperCase()]; };
+        var journSetP = journSetDepuisParametres(ctx.parametres);
         var byDay = {};
         var sigMap = {};
         var sigSansMail = {};
@@ -36440,9 +36573,10 @@
           // Signataire ayant signe SANS renseigner d'email (champ optionnel) :
           // on le remonte pour afficher un message utile plutot que "aucun signataire".
           else if (r.client_signataire_nom) sigSansMail[String(r.client_signataire_nom).trim()] = true;
-          if (!byDay[d]) byDay[d] = { date: d, machines: {}, metrage: 0, heures: 0, attente: 0 };
+          if (!byDay[d]) byDay[d] = { date: d, machines: {}, metrage: 0, heures: 0, attente: 0, journ: {} };
           var e = byDay[d];
           if (r.sondeuse_code) e.machines[String(r.sondeuse_code).toUpperCase()] = true;
+          var cleMachP = r.sondeuse_code ? String(r.sondeuse_code).toUpperCase().trim() : ("#" + r.id);
           // Metrage FACTURABLE (miroir de l'API send-validation-recap) :
           // total - sondages marques non facturables (drapeau ou commentaire).
           var nonFactSnap = 0;
@@ -36461,16 +36595,21 @@
             // sinon liste rf_activites_facturables. La colonne du releve compte
             // TOUTES les heures facturables (avant : seulement les ATTENTE, les
             // reunions securite / mobilisations / mises en place manquaient).
+            // Attente JOURNALIERE : 1 jour pour la machine, hors heures facturables
+            if (journSetP[libP]) { if (!(a && a.facturable === false) && dureeH(a) > 0) e.journ[cleMachP] = true; return; }
             var factP = (a && a.facturable === true) || (!(a && a.facturable === false) && isFactP(libP));
             if (factP) e.attente += dureeH(a);
           });
         });
         var lignes = Object.keys(byDay).sort().map(function(d) {
           var e = byDay[d];
-          return { date: e.date, machines: Object.keys(e.machines).sort().join(" + ") || "-",
+          var lP = { date: e.date, machines: Object.keys(e.machines).sort().join(" + ") || "-",
             metrage: Math.round(e.metrage * 10) / 10, heures: Math.round(e.heures * 100) / 100, attente: Math.round(e.attente * 100) / 100 };
+          var nbJP = Object.keys(e.journ).length;
+          if (nbJP > 0) lP.journalier = nbJP;
+          return lP;
         });
-        var totaux = lignes.reduce(function(t, l) { t.metrage += l.metrage; t.heures += l.heures; t.attente += l.attente; return t; }, { metrage: 0, heures: 0, attente: 0 });
+        var totaux = lignes.reduce(function(t, l) { t.metrage += l.metrage; t.heures += l.heures; t.attente += l.attente; t.journalier += parseInt(l.journalier, 10) || 0; return t; }, { metrage: 0, heures: 0, attente: 0, journalier: 0 });
         totaux.metrage = Math.round(totaux.metrage * 10) / 10;
         totaux.heures = Math.round(totaux.heures * 100) / 100;
         totaux.attente = Math.round(totaux.attente * 100) / 100;
@@ -36484,6 +36623,9 @@
       var appliquerArbitragesVal = function(snap, arbitrages) {
         var arr = Array.isArray(arbitrages) ? arbitrages : [];
         if (!arr.length || !snap || !Array.isArray(snap.lignes)) return snap;
+        // Libelles factures au jour : ceux FIGES dans le snapshot serveur, sinon la liste actuelle
+        var journLibsArb = {};
+        (Array.isArray(snap.journalier_libelles) ? snap.journalier_libelles : Object.keys(journSetDepuisParametres(ctx.parametres))).forEach(function(k) { journLibsArb[String(k).toUpperCase().trim()] = true; });
         var r2 = function(v) { return Math.round(v * 100) / 100; };
         var r1 = function(v) { return Math.round(v * 10) / 10; };
         var applique = 0;
@@ -36501,27 +36643,35 @@
             // Arbitrage d'UN libelle (ex. DEPLACEMENT) : miroir du serveur
             var lib0 = String((a && a.libelle) || "").trim();
             if (!lib0) return;
+            // Libelle facture AU JOUR : ses heures ne sont plus au releve (miroir serveur)
+            if (journLibsArb[lib0.toUpperCase()]) return;
             var atts = Object.assign({}, l.attentes || {});
             var libK = atts[lib0] != null ? lib0 : (Object.keys(atts).find(function(k2) { return k2.toUpperCase() === lib0.toUpperCase(); }) || lib0);
             if (val > 0) atts[libK] = r2(val); else delete atts[libK];
             l.attentes = atts;
             l.attente = r2(Object.keys(atts).reduce(function(s2, k2) { return s2 + (parseFloat(atts[k2]) || 0); }, 0));
           }
+          else if (champ === "journalier") {
+            var njA = Math.round(val);
+            if (njA > 0) l.journalier = njA; else delete l.journalier;
+          }
           else return;
           l.arbitre = true;
           applique++;
         });
         if (!applique) return snap;
-        var t = { metrage: 0, heures: 0, attente: 0 };
+        var t = { metrage: 0, heures: 0, attente: 0, journalier: 0 };
         snap.lignes.forEach(function(l) {
           t.metrage += parseFloat(l.metrage) || 0;
           t.heures += parseFloat(l.heures) || 0;
           t.attente += parseFloat(l.attente) || 0;
+          t.journalier += parseInt(l.journalier, 10) || 0;
         });
         snap.totaux = snap.totaux || {};
         snap.totaux.metrage = r1(t.metrage);
         snap.totaux.heures = r2(t.heures);
         snap.totaux.attente = r2(t.attente);
+        if (snap.totaux.journalier !== undefined || t.journalier > 0) snap.totaux.journalier = t.journalier;
         snap.nbArbitrages = applique;
         return snap;
       };
@@ -36562,7 +36712,10 @@
         });
         var actsFact = [];
         var totActs = 0, totHeures = 0, totMetrage = 0;
+        var journSetC = journSetDepuisParametres(ctx.parametres);
+        var machJ = {};
         rapsJour.forEach(function(r) {
+          if (rapportAAttenteJournaliere(r, journSetC, function(d0, f0) { return dureeHC({ debut: d0, fin: f0 }) * 60; })) machJ[r.sondeuse_code ? String(r.sondeuse_code).toUpperCase().trim() : "#" + r.id] = true;
           totHeures += (parseFloat(r.total_heures) || 0) / 60;
           var nonFactC = 0;
           (Array.isArray(r.sondages) ? r.sondages : []).forEach(function(s) {
@@ -36574,7 +36727,7 @@
           totMetrage += Math.max(0, (parseFloat(r.total_metres) || 0) - nonFactC);
           (Array.isArray(r.activites) ? r.activites : []).forEach(function(a) {
             var libC = String((a && a.libelle) || "").toUpperCase().trim();
-            var factC = (a && a.facturable === true) || (!(a && a.facturable === false) && !!facturablesC[libC]);
+            var factC = !journSetC[libC] && ((a && a.facturable === true) || (!(a && a.facturable === false) && !!facturablesC[libC]));
             if (!factC) return;
             var hC = dureeHC(a);
             if (hC <= 0) return;
@@ -36586,7 +36739,8 @@
           snapLigne: snapLigne, rapsJour: rapsJour, actsFact: actsFact,
           totActs: Math.round(totActs * 100) / 100,
           totHeures: Math.round(totHeures * 100) / 100,
-          totMetrage: Math.round(totMetrage * 10) / 10
+          totMetrage: Math.round(totMetrage * 10) / 10,
+          joursJ: Object.keys(machJ).length
         };
       };
       // ── Detail FACTURATION par jour pour l'apercu Validation client ──
@@ -36606,6 +36760,7 @@
           if (p.categorie === "rf_activites_facturables") facturablesV[String(p.valeur).toUpperCase()] = true;
         });
         var isFactV = function(lib) { return !!facturablesV[String(lib || "").toUpperCase()]; };
+        var journSetV = journSetDepuisParametres(ctx.parametres);
         var joursFrV = ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"];
         var isoWeekV = function(d) {
           var dt = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
@@ -36678,17 +36833,22 @@
             if (!a || !a.debut || !a.fin) return;
             var lib = String(a.libelle || "").toUpperCase();
             if (lib === "FORATION") row.hm += durBtwV(a.debut, a.fin) / 60;
-            if (isFactV(lib)) row.actHours[lib] = (row.actHours[lib] || 0) + (durBtwV(a.debut, a.fin) / 60);
+            if (isFactV(lib) && !journSetV[lib.trim()]) row.actHours[lib] = (row.actHours[lib] || 0) + (durBtwV(a.debut, a.fin) / 60);
           });
+          row.journ = rapportAAttenteJournaliere(r, journSetV, durBtwV) ? 1 : 0;
+          row._cleJ = row.journ ? (dStr + "|" + (r.sondeuse_code ? String(r.sondeuse_code).toUpperCase().trim() : "#" + r.id)) : "";
           return row;
         }).sort(function(a, b) { return a.date === b.date ? a.sondeuse.localeCompare(b.sondeuse) : a.date.localeCompare(b.date); });
-        var totaux = { metrage: 0, brut: 0, aircore: 0, mft: 0, hmo: 0, hm: 0, actHours: {} };
+        var totaux = { metrage: 0, brut: 0, aircore: 0, mft: 0, hmo: 0, hm: 0, actHours: {}, journ: 0 };
+        var joursVusV = {};
         rows.forEach(function(row) {
+          // 1 jour par machine et par jour : un 2e rapport de la meme machine le meme jour affiche 0
+          if (row.journ) { if (joursVusV[row._cleJ]) row.journ = 0; else { joursVusV[row._cleJ] = true; totaux.journ += 1; } }
           totaux.metrage += row.metrage; totaux.brut += row.brut; totaux.aircore += row.aircore;
           totaux.mft += row.mft; totaux.hmo += row.hmo; totaux.hm += row.hm;
           actColsList.forEach(function(a) { totaux.actHours[a] = (totaux.actHours[a] || 0) + (row.actHours[a] || 0); });
         });
-        return { rows: rows, actCols: actColsList, totaux: totaux };
+        return { rows: rows, actCols: actColsList, totaux: totaux, avecJourn: totaux.journ > 0 };
       };
       // (histoEmailsChantier supprimee 2026-10-06 : les replis automatiques de
       // destinataire ont ete retires — le destinataire du releve est UNIQUEMENT
@@ -36787,17 +36947,18 @@
       var arbitrerCorrection = function(v, cor) {
         // Un AJOUT DE PASSE = des METRES (audit C2 : il partait sur le champ
         // attente -> des metres factures comme des heures).
-        var champA = cor.champ === "passe" || cor.champ === "metrage" ? "metrage" : cor.champ === "heures" ? "heures" : cor.champ === "activite" ? "activite" : "attente";
+        var champA = cor.champ === "passe" || cor.champ === "metrage" ? "metrage" : cor.champ === "heures" ? "heures" : cor.champ === "activite" ? "activite" : cor.champ === "journalier" ? "journalier" : "attente";
         if (cor.champ === "passe") { alert("Un ajout de passe s'arbitre via le champ Metrage : saisis le nouveau metrage TOTAL de la journee."); }
         var defVal = cor.champ === "passe" ? "" : String(cor.apres != null ? cor.apres : "");
         var saisie = window.prompt(
           "ARBITRAGE : appliquer la valeur directement sur le RELEVE (le rapport n'est pas modifie).\n\n"
-          + "Jour " + fmtDArb(cor.date) + " - " + (champA === "metrage" ? "metrage (m)" : champA === "heures" ? "heures machine (h)" : champA === "activite" ? ("heures " + (cor.libelle || "activite") + " (h)") : "heures facturables / attente (h)")
+          + "Jour " + fmtDArb(cor.date) + " - " + (champA === "metrage" ? "metrage (m)" : champA === "heures" ? "heures machine (h)" : champA === "activite" ? ("heures " + (cor.libelle || "activite") + " (h)") : champA === "journalier" ? "jours d'attente journaliere (nombre entier)" : "heures facturables / attente (h)")
           + "\nDemande client : " + (cor.avant != null ? cor.avant + " -> " : "") + cor.apres + (cor.commentaire ? " (" + cor.commentaire + ")" : "")
-          + "\n\nValeur a inscrire sur le releve (decimale, ex 1.5) :", defVal);
+          + "\n\nValeur a inscrire sur le releve (" + (champA === "journalier" ? "nombre entier de jours" : "decimale, ex 1.5") + ") :", defVal);
         if (saisie === null) return;
         var valN = parseFloat(String(saisie).replace(",", "."));
         if (isNaN(valN) || valN < 0) { alert("Valeur invalide"); return; }
+        if (champA === "journalier") valN = Math.round(valN);
         var pArb = { action: "set", date: String(cor.date).substring(0, 10), champ: champA, valeur: valN, motif: String(cor.commentaire || "arbitrage") };
         if (champA === "activite") pArb.libelle = String(cor.libelle || "");
         posterArbitrage(v, pArb, "Arbitrage enregistre - renvoie le releve pour que le client recoive la version ajustee");
@@ -37175,7 +37336,7 @@
                 h("span", { style: { fontSize: 11, color: "#818cf8", fontWeight: 700, whiteSpace: "nowrap" } }, per.label + (finChantier ? " - facturation en fin de chantier" : " (cloture " + (c.jourCloture || 25) + (prolongeJ ? " + " + prolongeJ + " j" : "") + ")")),
                 h("span", { style: { fontSize: 11.5, color: destOk ? "#a1a1aa" : "#fbbf24" } }, destAffiche),
                 h("span", { style: { fontSize: 12, color: "#a5b4fc", fontWeight: 700, marginLeft: "auto" } },
-                  nbJours + " j - " + tot.metrage.toLocaleString("fr-FR") + " m - " + fmtHeuresMin(tot.heures) + (tot.attente ? " - " + fmtHeuresMin(tot.attente) + " facturables" : "")),
+                  nbJours + " j - " + tot.metrage.toLocaleString("fr-FR") + " m - " + fmtHeuresMin(tot.heures) + (tot.attente ? " - " + fmtHeuresMin(tot.attente) + " facturables" : "") + ((parseInt(tot.journalier, 10) || 0) > 0 ? " - " + tot.journalier + " j att. journaliere" : "")),
                 v && v.bon_commande ? h("span", { style: pillStyle("rgba(56,189,248,0.12)", "rgba(56,189,248,0.40)", "#7dd3fc"), title: "Bon de commande transmis par le client" }, "BC " + v.bon_commande) : null,
                 pill
               ),
@@ -37190,14 +37351,15 @@
                   var estM = cor.champ === "metrage";
                   var estH = cor.champ === "heures";
                   var estAct = cor.champ === "activite";
-                  var lblCh = estM ? "Metrage" : estH ? "Heures" : estPasse ? "Ajout de passe" : estAct ? (cor.libelle || "Activite") : "Attente";
+                  var estJ = cor.champ === "journalier";
+                  var lblCh = estM ? "Metrage" : estH ? "Heures" : estPasse ? "Ajout de passe" : estAct ? (cor.libelle || "Activite") : estJ ? "Attente journaliere (jours)" : "Attente";
                   var corKey = String(v.id) + "|" + ci;
                   var ouvert = corDetail === corKey;
                   // Valeurs avant/apres : affichees en h+minutes (ou m) plutot
                   // qu'en decimales brutes, pour savoir de quoi on parle
                   var avantN = cor.avant != null ? parseFloat(String(cor.avant).replace(",", ".")) : NaN;
                   var apresN = parseFloat(String(cor.apres).replace(",", "."));
-                  var fmtValCor = function(x) { return estM || estPasse ? ((Math.round(x * 10) / 10).toLocaleString("fr-FR") + " m") : fmtHeuresMin(x); };
+                  var fmtValCor = function(x) { return estM || estPasse ? ((Math.round(x * 10) / 10).toLocaleString("fr-FR") + " m") : estJ ? (Math.round(x) + " j") : fmtHeuresMin(x); };
                   // Ligne CLIQUABLE : ouvre le rapport du jour en Edition complete
                   // (les modifs demandees y restent affichees pendant la correction)
                   var ligneCor = h("div", {
@@ -37231,7 +37393,7 @@
                   if (ouvert) {
                     var det = buildCorDetail(c, v, cor);
                     var sl = det.snapLigne;
-                    var valActuelle = estM ? det.totMetrage : estH ? det.totHeures : det.totActs;
+                    var valActuelle = estM ? det.totMetrage : estH ? det.totHeures : estJ ? det.joursJ : det.totActs;
                     var deltaTxt = (isNaN(avantN) || isNaN(apresN)) ? "" : " (" + (apresN >= avantN ? "+ " : "- ") + fmtValCor(Math.abs(apresN - avantN)) + ")";
                     var colExplique = estM
                       ? "La colonne Metrage du releve = metres FACTURABLES de cette journee (sondages marques non facturables exclus), toutes machines du chantier confondues."
@@ -37239,6 +37401,8 @@
                         ? "La colonne Heures du releve = heures machine TOTALES de cette journee, toutes machines du chantier confondues."
                         : estPasse
                           ? "Le client demande d'AJOUTER une passe (des metres oublies) sur un forage de cette journee."
+                          : estJ
+                          ? "La colonne Att. journ. (j) du releve = nombre de MACHINES ayant une attente journaliere ce jour-la (1 jour par machine, quelle que soit la duree), facture au prix journalier du chantier."
                           : "La colonne Attente du releve additionne TOUTES les activites facturables de cette journee (attentes, demobilisation, deplacement, mobilisation, reunion securite...), toutes machines du chantier confondues. C'est la valeur d'UN SEUL JOUR, pas un total de periode.";
                     var lblPan = { fontSize: 9.5, fontWeight: 800, textTransform: "uppercase", letterSpacing: 0.6, color: "#a1a1aa", marginBottom: 3 };
                     panneau = h("div", { style: { margin: "0 0 3px", padding: "10px 14px", borderRadius: "0 0 8px 0", background: "rgba(245,158,11,0.03)", borderLeft: "3px solid #d97706", border: "1px solid rgba(245,158,11,0.25)", borderTop: "1px dashed rgba(245,158,11,0.25)", fontSize: 12, color: "#d4d4d8", display: "flex", flexDirection: "column", gap: 9 } },
@@ -37247,10 +37411,11 @@
                         sl ? h("div", null,
                           h("span", { style: { fontWeight: 700 } }, sl.machines || "-"),
                           h("span", { style: { color: "#a1a1aa" } }, "  -  " + (sl.metrage || 0).toLocaleString("fr-FR") + " m  -  " + fmtHeuresMin(sl.heures || 0) + " machine  -  "),
-                          h("span", { style: { fontWeight: 800, color: lblCh === "Attente" ? "#fbbf24" : "#d4d4d8" } }, fmtHeuresMin(sl.attente || 0) + " facturables"))
+                          h("span", { style: { fontWeight: 800, color: lblCh === "Attente" ? "#fbbf24" : "#d4d4d8" } }, fmtHeuresMin(sl.attente || 0) + " facturables"),
+                          (parseInt(sl.journalier, 10) || 0) > 0 ? h("span", { style: { fontWeight: 800, color: estJ ? "#fbbf24" : "#d4d4d8" } }, "  -  " + sl.journalier + " j att. journaliere") : null)
                           : h("div", { style: { color: "#a1a1aa" } }, "Ligne absente du releve envoye (jour sans rapport a l'envoi).")),
                       h("div", { style: { fontSize: 11.5, color: "#a1a1aa", fontStyle: "italic" } }, colExplique),
-                      !estPasse && !estM && !estH && det.actsFact.length > 0 ? h("div", null,
+                      !estPasse && !estM && !estH && !estJ && det.actsFact.length > 0 ? h("div", null,
                         h("div", { style: lblPan }, "Decomposition de la colonne (rapports actuels)"),
                         det.actsFact.map(function(af, ai) {
                           return h("div", { key: ai, style: { display: "flex", gap: 10, padding: "1px 0", flexWrap: "wrap" } },
@@ -37261,7 +37426,7 @@
                         h("div", { style: { display: "flex", gap: 10, padding: "4px 0 0", borderTop: "1px solid rgba(255,255,255,0.08)", marginTop: 4 } },
                           h("span", { style: { fontWeight: 800 } }, "Total de la colonne aujourd'hui"),
                           h("span", { style: { marginLeft: "auto", fontWeight: 800, color: "#fde68a" } }, fmtHeuresMin(det.totActs)))) : null,
-                      (estM || estH) ? h("div", null,
+                      (estM || estH || estJ) ? h("div", null,
                         h("div", { style: lblPan }, "Valeur actuelle (rapports actuels)"),
                         h("div", null, fmtValCor(valActuelle) + " sur " + det.rapsJour.length + " rapport" + (det.rapsJour.length > 1 ? "s" : ""))) : null,
                       !estPasse && !isNaN(avantN) && Math.abs(valActuelle - avantN) > 0.011 ? h("div", { style: { fontSize: 11.5, fontWeight: 700, color: "#fbbf24" } },
@@ -37286,13 +37451,18 @@
               // chaque reconstruction ; retirables tant que non facture.
               v && Array.isArray(v.arbitrages) && v.arbitrages.length ? h("div", { style: { marginTop: 6 } },
                 v.arbitrages.map(function(a, ai) {
-                  var valAff = a.champ === "metrage" ? ((parseFloat(a.valeur) || 0).toLocaleString("fr-FR") + " m") : fmtHeuresMin(a.valeur);
+                  var valAff = a.champ === "metrage" ? ((parseFloat(a.valeur) || 0).toLocaleString("fr-FR") + " m") : a.champ === "journalier" ? (Math.round(parseFloat(a.valeur) || 0) + " j") : fmtHeuresMin(a.valeur);
                   var modifiable = statut === "brouillon" || statut === "envoye" || statut === "refuse";
+                  // Arbitrage d'heures sur une journee qui a aussi une attente
+                  // journaliere : a reverifier (pose avant la bascule au jour ?)
+                  var ligneArb = (v && v.snapshot && Array.isArray(v.snapshot.lignes) ? v.snapshot.lignes : []).find(function(lA) { return String(lA.date || "").substring(0, 10) === String(a.date || "").substring(0, 10); });
+                  var aReverifier = (a.champ === "attente" || a.champ === "activite") && ligneArb && (parseInt(ligneArb.journalier, 10) || 0) > 0;
                   return h("div", { key: "arb-" + ai, style: { borderLeft: "3px solid #8b5cf6", background: "rgba(139,92,246,0.08)", padding: "6px 12px", margin: "3px 0", borderRadius: "0 6px 6px 0", fontSize: 12, display: "flex", gap: 10, alignItems: "baseline", flexWrap: "wrap" } },
-                    h("span", { style: { fontSize: 9.5, fontWeight: 800, textTransform: "uppercase", letterSpacing: 0.6, color: "#c4b5fd", whiteSpace: "nowrap" } }, "Arbitrage - " + (a.champ === "metrage" ? "Metrage" : a.champ === "heures" ? "Heures" : a.champ === "activite" ? (a.libelle || "Activite") : "Attente") + " du " + fmtD(a.date)),
+                    h("span", { style: { fontSize: 9.5, fontWeight: 800, textTransform: "uppercase", letterSpacing: 0.6, color: "#c4b5fd", whiteSpace: "nowrap" } }, "Arbitrage - " + (a.champ === "metrage" ? "Metrage" : a.champ === "heures" ? "Heures" : a.champ === "activite" ? (a.libelle || "Activite") : a.champ === "journalier" ? "Attente journaliere" : "Attente") + " du " + fmtD(a.date)),
                     h("span", { style: { fontWeight: 800, color: "#ddd6fe" } }, valAff),
                     a.motif ? h("span", { style: { fontStyle: "italic", color: "#a1a1aa" } }, "\u00ab " + a.motif + " \u00bb") : null,
                     h("span", { style: { fontSize: 10.5, color: "#71717a" } }, "inscrit sur le releve - le rapport n'est pas modifie"),
+                    aReverifier ? h("span", { title: "Ce jour porte aussi une attente journaliere (facturee au jour) : verifier que ces heures ne la comptent pas une 2e fois", style: { fontSize: 10, fontWeight: 800, padding: "1px 8px", borderRadius: 999, background: "rgba(245,158,11,0.15)", border: "1px solid rgba(245,158,11,0.45)", color: "#fde68a" } }, "A reverifier : attente journaliere ce jour") : null,
                     modifiable ? h("span", {
                       onClick: function() { retirerArbitrage(v, a); },
                       style: { marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10.5, fontWeight: 700, color: "#fda4af", cursor: "pointer", whiteSpace: "nowrap" } },
@@ -37314,6 +37484,9 @@
                 // a un prix deplacement configure
                 var depImp = imp.deplacement && (parseFloat(imp.deplacement.heures) || 0) > 0 ? imp.deplacement : null;
                 if (depImp) lignesImp.push({ bc: depImp.bc, label: "Deplacement", vol_m: 0, qte: fmtHeuresMin(depImp.heures), compte: depImp.compte, montant: parseFloat(depImp.montant) || 0 });
+                // Attente journaliere : facturee au jour (prix journalier du chantier)
+                var jourImp = imp.journalier && (parseInt(imp.journalier.jours, 10) || 0) > 0 ? imp.journalier : null;
+                if (jourImp) lignesImp.push({ bc: jourImp.bc, label: "Attente journaliere", vol_m: 0, qte: jourImp.jours + " j", compte: jourImp.compte, montant: parseFloat(jourImp.montant) || 0 });
                 var ordreBc = [];
                 var parBc = {};
                 lignesImp.forEach(function(l) {
@@ -37356,7 +37529,7 @@
                     var totXAll = lignesImp.reduce(function(s, l) { return s + l.montant; }, 0);
                     return h("div", { style: { display: "flex", gap: 10, flexWrap: "wrap", fontSize: 12, padding: "6px 0 0", marginTop: 4, borderTop: "1px solid rgba(56,189,248,0.25)", color: "#e5e7eb", fontWeight: 800 } },
                       h("span", { style: { minWidth: 110 } }, "TOTAL"),
-                      h("span", null, totMAll.toLocaleString("fr-FR") + " m" + (att ? " + " + fmtHeuresMin(att.heures) + " attente" : "") + (depImp ? " + " + fmtHeuresMin(depImp.heures) + " depl." : "")),
+                      h("span", null, totMAll.toLocaleString("fr-FR") + " m" + (att ? " + " + fmtHeuresMin(att.heures) + " attente" : "") + (depImp ? " + " + fmtHeuresMin(depImp.heures) + " depl." : "") + (jourImp ? " + " + jourImp.jours + " j att. journ." : "")),
                       h("span", { style: { marginLeft: "auto", color: "#7dd3fc" } }, fmtNum(Math.round(totXAll)) + " XPF")
                     );
                   })()
@@ -37454,8 +37627,9 @@
             // Rapports modifies depuis l'envoi ? (compare au snapshot fige ; tolerance
             // large car le snapshot arrondit JOUR PAR JOUR et le detail arrondit une
             // seule fois en fin de somme - sans ca, faux positifs d'arrondi)
-            var snapDiff = fige && !snapFallback && (Math.abs(brutR - (snapTot.metrage || 0)) > 1 || Math.abs(heuresR - (snapTot.heures || 0)) > 0.5);
-            var headCols = ["Date", "Jour", "Sem.", "Sondeuse", "Sondeur", "Metrage fact. (m)", "AIRCORE (m)", "MFT (m)", "H. machine", "H. foration"].concat(det.actCols);
+            var snapDiff = fige && !snapFallback && (Math.abs(brutR - (snapTot.metrage || 0)) > 1 || Math.abs(heuresR - (snapTot.heures || 0)) > 0.5 || (snapTot.journalier !== undefined && (parseInt(snapTot.journalier, 10) || 0) !== det.totaux.journ));
+            var snapJourn = (parseInt(snapTot.journalier, 10) || 0) > 0;
+            var headCols = ["Date", "Jour", "Sem.", "Sondeuse", "Sondeur", "Metrage fact. (m)", "AIRCORE (m)", "MFT (m)", "H. machine", "H. foration"].concat(det.actCols).concat(det.avecJourn ? ["Att. journ. (j)"] : []);
             var nbLeft = 5; // colonnes texte alignees a gauche
             var fmtNum2 = function(v) { return v ? (Math.round(v * 100) / 100).toLocaleString("fr-FR") : ""; };
             var tdS = function(right, extra) { return Object.assign({ padding: "6px 10px", borderBottom: "1px solid rgba(255,255,255,0.04)", textAlign: right ? "right" : "left", whiteSpace: "nowrap" }, extra || {}); };
@@ -37469,7 +37643,7 @@
                 h("div", { style: { maxHeight: 420, overflowY: "auto", overflowX: "auto", WebkitOverflowScrolling: "touch" } },
                   h("table", { style: { width: "100%", borderCollapse: "collapse", fontSize: 12.5 } },
                     h("thead", null, h("tr", { style: { background: "rgba(0,0,0,0.25)" } },
-                      ["Date", "Machine(s)", "Metrage (m)", "Heures", "H. facturables"].map(function(cName, ci) {
+                      ["Date", "Machine(s)", "Metrage (m)", "Heures", "H. facturables"].concat(snapJourn ? ["Att. journ. (j)"] : []).map(function(cName, ci) {
                         return h("th", { key: cName, style: { padding: "8px 10px", fontSize: 10.5, fontWeight: 700, color: "#a1a1aa", textTransform: "uppercase", textAlign: ci < 2 ? "left" : "right", borderBottom: "1px solid rgba(255,255,255,0.07)" } }, cName);
                       })
                     )),
@@ -37480,14 +37654,16 @@
                           h("td", { style: { padding: "6px 10px", borderBottom: "1px solid rgba(255,255,255,0.04)", color: "#a78bfa" } }, l.machines),
                           h("td", { style: { padding: "6px 10px", borderBottom: "1px solid rgba(255,255,255,0.04)", textAlign: "right" } }, (l.metrage || 0).toLocaleString("fr-FR")),
                           h("td", { style: { padding: "6px 10px", borderBottom: "1px solid rgba(255,255,255,0.04)", textAlign: "right" } }, (l.heures || 0).toLocaleString("fr-FR")),
-                          h("td", { style: { padding: "6px 10px", borderBottom: "1px solid rgba(255,255,255,0.04)", textAlign: "right" } }, (l.attente || 0).toLocaleString("fr-FR"))
+                          h("td", { style: { padding: "6px 10px", borderBottom: "1px solid rgba(255,255,255,0.04)", textAlign: "right" } }, (l.attente || 0).toLocaleString("fr-FR")),
+                          snapJourn ? h("td", { style: { padding: "6px 10px", borderBottom: "1px solid rgba(255,255,255,0.04)", textAlign: "right", color: "#fcd34d" } }, l.journalier ? String(l.journalier) : "") : null
                         );
                       }),
                       h("tr", { style: { fontWeight: 800, background: "rgba(99,102,241,0.08)" } },
                         h("td", { style: { padding: "8px 10px" }, colSpan: 2 }, "TOTAL"),
                         h("td", { style: { padding: "8px 10px", textAlign: "right", color: "#a5b4fc" } }, (snapTot.metrage || 0).toLocaleString("fr-FR")),
                         h("td", { style: { padding: "8px 10px", textAlign: "right" } }, (snapTot.heures || 0).toLocaleString("fr-FR")),
-                        h("td", { style: { padding: "8px 10px", textAlign: "right" } }, (snapTot.attente || 0).toLocaleString("fr-FR"))
+                        h("td", { style: { padding: "8px 10px", textAlign: "right" } }, (snapTot.attente || 0).toLocaleString("fr-FR")),
+                        snapJourn ? h("td", { style: { padding: "8px 10px", textAlign: "right", color: "#fcd34d" } }, String(snapTot.journalier)) : null
                       )
                     )
                   )
@@ -37497,7 +37673,7 @@
             }
             return h(Modal, { title: "Detail par jour - " + apercuVal.chantier.titre + " - " + apercuVal.periode.label, onClose: function() { setApercuVal(null); }, size: 1000, fullscreen: true },
               snapDiff ? h("div", { style: { marginBottom: 10, padding: "8px 12px", borderRadius: 8, background: "rgba(251,191,36,0.08)", border: "1px solid rgba(251,191,36,0.35)", fontSize: 12, color: "#fde68a" } },
-                "Les rapports ont change depuis l'envoi : le releve envoye au client totalisait " + (snapTot.metrage || 0).toLocaleString("fr-FR") + " m / " + (snapTot.heures || 0).toLocaleString("fr-FR") + " h. Le detail ci-dessous reflete les rapports ACTUELS.") : null,
+                "Les rapports ont change depuis l'envoi : le releve envoye au client totalisait " + (snapTot.metrage || 0).toLocaleString("fr-FR") + " m / " + (snapTot.heures || 0).toLocaleString("fr-FR") + " h" + (snapTot.journalier !== undefined ? " / " + (parseInt(snapTot.journalier, 10) || 0) + " j d'attente journaliere" : "") + ". Le detail ci-dessous reflete les rapports ACTUELS (et la liste actuelle des attentes journalieres).") : null,
               h("div", { style: { maxHeight: 420, overflowY: "auto", overflowX: "auto", WebkitOverflowScrolling: "touch" } },
                 h("table", { style: { width: "100%", borderCollapse: "collapse", fontSize: 12 } },
                   h("thead", null, h("tr", { style: { background: "rgba(0,0,0,0.25)" } },
@@ -37520,7 +37696,8 @@
                         h("td", { style: tdS(true) }, fmtNum2(l.mft)),
                         h("td", { style: tdS(true) }, fmtNum2(l.hmo)),
                         h("td", { style: tdS(true) }, fmtNum2(l.hm)),
-                        det.actCols.map(function(a) { return h("td", { key: a, style: tdS(true) }, fmtNum2(l.actHours[a] || 0)); })
+                        det.actCols.map(function(a) { return h("td", { key: a, style: tdS(true) }, fmtNum2(l.actHours[a] || 0)); }),
+                        det.avecJourn ? h("td", { style: tdS(true, { color: "#fcd34d", fontWeight: 700 }) }, l.journ ? "1" : "") : null
                       );
                     }),
                     det.rows.length > 0 ? h("tr", { style: { fontWeight: 800, background: "rgba(99,102,241,0.08)" } },
@@ -37530,7 +37707,8 @@
                       h("td", { style: { padding: "8px 10px", textAlign: "right" } }, fmtNum2(det.totaux.mft)),
                       h("td", { style: { padding: "8px 10px", textAlign: "right" } }, fmtNum2(det.totaux.hmo)),
                       h("td", { style: { padding: "8px 10px", textAlign: "right" } }, fmtNum2(det.totaux.hm)),
-                      det.actCols.map(function(a) { return h("td", { key: a, style: { padding: "8px 10px", textAlign: "right" } }, fmtNum2(det.totaux.actHours[a] || 0)); })
+                      det.actCols.map(function(a) { return h("td", { key: a, style: { padding: "8px 10px", textAlign: "right" } }, fmtNum2(det.totaux.actHours[a] || 0)); }),
+                      det.avecJourn ? h("td", { style: { padding: "8px 10px", textAlign: "right", color: "#fcd34d" } }, String(det.totaux.journ)) : null
                     ) : null
                   )
                 )
