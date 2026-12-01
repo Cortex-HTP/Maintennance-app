@@ -33401,6 +33401,10 @@
       // cle = id validation + index de la correction, une seule ouverte a la fois
       var _corDetail = useState(null); var corDetail = _corDetail[0]; var setCorDetail = _corDetail[1];
       var _sendingValId = useState(null); var sendingValId = _sendingValId[0]; var setSendingValId = _sendingValId[1];
+      // Date d'arrete par releve (2026-12-01) : carte dont le choix de date est
+      // deplie (cle chantier|debut) + carte en cours d'enregistrement
+      var _arreteOuvert = useState(null); var arreteOuvert = _arreteOuvert[0]; var setArreteOuvert = _arreteOuvert[1];
+      var _arreteBusy = useState(null); var arreteBusy = _arreteBusy[0]; var setArreteBusy = _arreteBusy[1];
       var _destChantier = useState([]); var destChantier = _destChantier[0]; var setDestChantier = _destChantier[1];
       // Dans le recap mensuel : "synthese" (par employe x sondeuse) ou "detail_jour" (1 ligne par date/employe)
       var _relevesRecapMode = useState("synthese"); var relevesRecapMode = _relevesRecapMode[0]; var setRelevesRecapMode = _relevesRecapMode[1];
@@ -36209,7 +36213,43 @@
         var fmtP = function(s) { return s.substring(8, 10) + "/" + s.substring(5, 7) + "/" + s.substring(0, 4); };
         return { debut: debut, fin: fin, label: "Du " + fmtP(debut) + " au " + fmtP(fin) };
       };
-      var MOIS_FR_VAL = ["Janvier", "Fevrier", "Mars", "Avril", "Mai", "Juin", "Juillet", "Aout", "Septembre", "Octobre", "Novembre", "Decembre"];
+      // ── DATE D'ARRETE CHOISIE PAR RELEVE (2026-12-01, demande Tomy : fin de
+      // chantier Ouaco le 01/12, un jour apres la cloture du 30/11) ──
+      // Le jour de cloture de la fiche PROPOSE la periode ; un releve peut etre
+      // prolonge de quelques jours (snapshot.fin_choisie, pose par
+      // /api/validation-arrete) et le releve SUIVANT repart du lendemain.
+      // MIROIR EXACT de ajusterPeriode (APP Employes, api/_recap-validation.js) :
+      // toute modification se fait des DEUX cotes.
+      var PROLONG_MAX_VAL = 7;
+      var plusJoursVal = function(iso, n) {
+        var s = String(iso || "").substring(0, 10);
+        var d = new Date(parseInt(s.substring(0, 4), 10), parseInt(s.substring(5, 7), 10) - 1, parseInt(s.substring(8, 10), 10));
+        d.setDate(d.getDate() + n);
+        return d.getFullYear() + "-" + p2Val(d.getMonth() + 1) + "-" + p2Val(d.getDate());
+      };
+      var ecartJoursVal = function(a, b) {
+        var da = new Date(String(a).substring(0, 10) + "T00:00:00"), db = new Date(String(b).substring(0, 10) + "T00:00:00");
+        return Math.round((db.getTime() - da.getTime()) / 86400000);
+      };
+      var finChoisieVal = function(x) {
+        var s = x && x.snapshot && x.snapshot.fin_choisie ? String(x.snapshot.fin_choisie).substring(0, 10) : "";
+        return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : "";
+      };
+      var ajusterPeriodeVal = function(p, chantierId) {
+        if (!p || !p.debut || !p.fin) return null;
+        var liste = (vals || []).filter(function(x) { return String(x.chantier_id) === String(chantierId); })
+          .map(function(x) { return { debut: String(x.periode_debut || "").substring(0, 10), fc: finChoisieVal(x) }; })
+          .filter(function(x) { return x.debut && x.fc; });
+        var debut = p.debut, fin = p.fin;
+        var borneDebut = plusJoursVal(p.debut, PROLONG_MAX_VAL - 1);
+        liste.forEach(function(x) { if (x.debut < p.debut && x.fc >= debut && x.fc <= borneDebut) debut = plusJoursVal(x.fc, 1); });
+        var borneFin = plusJoursVal(p.fin, PROLONG_MAX_VAL);
+        liste.forEach(function(x) { if (x.debut === debut && x.fc > p.fin && x.fc <= borneFin) fin = x.fc; });
+        if (debut > fin) return null;
+        var fmtP2 = function(s) { return s.substring(8, 10) + "/" + s.substring(5, 7) + "/" + s.substring(0, 4); };
+        return { debut: debut, fin: fin, label: "Du " + fmtP2(debut) + " au " + fmtP2(fin), normaleDebut: p.debut, normaleFin: p.fin, finChoisie: fin !== p.fin ? fin : null };
+      };
+      var MOIS_FR_VAL =["Janvier", "Fevrier", "Mars", "Avril", "Mai", "Juin", "Juillet", "Aout", "Septembre", "Octobre", "Novembre", "Decembre"];
       var moisRecentsVal = (function() {
         var out = [];
         var now = new Date();
@@ -36536,6 +36576,44 @@
             .catch(function(e) { setSendingValId(null); alert("Erreur reseau : " + (e && e.message)); });
         });
       };
+      // ── DATE D'ARRETE d'un releve (2026-12-01) : prolonger le releve de
+      // quelques jours au-dela de la cloture (fin = "AAAA-MM-JJ") ou revenir a
+      // la cloture normale (fin = null). Le serveur decide et ecrit ; ici on
+      // remplace la ligne recue puis on recharge tout.
+      var poserArrete = function(c, mois, per, fin) {
+        var key = c.id + "|" + per.debut;
+        if (arreteBusy) return;
+        var fmtA = function(iso) { var s = String(iso || "").substring(0, 10).split("-"); return s.length === 3 ? s[2] + "/" + s[1] + "/" + s[0] : "-"; };
+        if (fin && !confirm("Arreter le releve " + c.titre + " au " + fmtA(fin) + " au lieu du " + fmtA(per.normaleFin) + " ?\n\nLe releve couvrira du " + fmtA(per.debut) + " au " + fmtA(fin) + ". Le releve suivant de ce chantier repartira du lendemain. Rien n'est envoye au client par cette action.")) return;
+        setArreteBusy(key);
+        supabase.auth.getSession().then(function(s) {
+          var tkn = s && s.data && s.data.session ? s.data.session.access_token : null;
+          if (!tkn) { setArreteBusy(null); alert("Session expiree, reconnecte-toi."); return; }
+          fetch(EMPLOYES_API_BASE + "/api/validation-arrete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: "Bearer " + tkn },
+            body: JSON.stringify({ chantier_id: c.id, mois: mois, fin: fin })
+          }).then(function(r) { return r.json().then(function(j) { return { ok: r.ok, j: j }; }); })
+            .then(function(out) {
+              setArreteBusy(null);
+              if (!out.ok || !out.j || !out.j.ok) { alert("Date d'arrete non modifiee : " + ((out.j && out.j.error) || "erreur serveur")); return; }
+              var rowA = out.j.row;
+              var supA = Array.isArray(out.j.supprimes) ? out.j.supprimes : [];
+              setVals(function(prev) {
+                var liste = (prev || []).filter(function(x) { return supA.indexOf(x.id) < 0; });
+                if (!rowA) return liste;
+                var vu = false;
+                liste = liste.map(function(x) { if (x.id === rowA.id) { vu = true; return Object.assign({}, x, rowA); } return x; });
+                if (!vu) liste = [rowA].concat(liste);
+                return liste;
+              });
+              if (!fin) setArreteOuvert(null);
+              if (showToast) showToast(fin ? ("Releve arrete au " + fmtA(out.j.periode_fin) + " - rien n'est envoye tant que tu ne cliques pas Envoyer") : ("Releve ramene a sa cloture normale (" + fmtA(out.j.periode_fin) + ")"), "success");
+              setRefreshFlag(function(f) { return f + 1; });
+            })
+            .catch(function(e) { setArreteBusy(null); alert("Erreur reseau : " + (e && e.message)); });
+        });
+      };
       // ── ARBITRAGE sur le releve (2026-10-06, demande Tomy) : quand le
       // rapport source ne peut pas etre modifie, la correction du client est
       // appliquee DIRECTEMENT sur le releve. Stockee sur la validation
@@ -36722,10 +36800,19 @@
         var chMap = {};
         (dbChantiers || []).forEach(function(c) { if (c.statut === "En cours") chMap[String(c.id)] = c; });
         (vals || []).forEach(function(x) {
-          if (String(x.periode_fin || "").substring(0, 7) !== moisSel) return;
+          // Releve PROLONGE au-dela de son mois (ex. 01/11 -> 01/12) : il reste
+          // rattache au mois de sa cloture NORMALE, sinon la carte d'un chantier
+          // passe en Termine disparaissait du mois ou on la cherche.
+          var finDansMois = String(x.periode_fin || "").substring(0, 7) === moisSel;
+          if (!finDansMois && !finChoisieVal(x)) return;
           if (!chMap[String(x.chantier_id)]) {
             var c2 = (dbChantiers || []).find(function(cc) { return String(cc.id) === String(x.chantier_id); });
-            if (c2) chMap[String(c2.id)] = c2;
+            if (!c2) return;
+            if (!finDansMois) {
+              var pN = c2.jourCloture === 0 ? null : ajusterPeriodeVal(periodePourMoisVal(moisSel, c2.jourCloture), c2.id);
+              if (!pN || pN.debut !== String(x.periode_debut || "").substring(0, 10)) return;
+            }
+            chMap[String(c2.id)] = c2;
           }
         });
         var chList = Object.keys(chMap).map(function(k) { return chMap[k]; })
@@ -36807,7 +36894,10 @@
               if (factureeFC && moisSel > moisFinC) return null;
               per = { debut: d1c, fin: d2c, label: "Chantier complet du " + fmtD(d1c) + " au " + fmtD(d2c) };
             } else {
-              per = periodePourMoisVal(moisSel, c.jourCloture);
+              // Periode REELLE : date d'arrete choisie sur ce releve, ou debut
+              // decale parce que le releve precedent a ete prolonge. null = le
+              // releve precedent couvre deja tout le mois -> pas de carte.
+              per = ajusterPeriodeVal(periodePourMoisVal(moisSel, c.jourCloture), c.id);
             }
             if (!per) return null;
             var enCours = finChantier ? false : per.fin >= todayIsoVal; // pas encore cloturee
@@ -36890,10 +36980,59 @@
             // reste 'valide') : action volontaire avec avertissement detaille, la
             // validation est annulee cote serveur.
             var renvoiApresValide = statut === "valide" && !enCours && !(v && v.facture_envoyee_at);
+            // ── Date d'arrete de CE releve ──
+            // Modifiable tant que le releve n'est pas chez le client (brouillon
+            // ou refuse) ; le serveur (/api/validation-arrete) refait tous les
+            // controles. Suggestion automatique quand la FIN DU CHANTIER (fiche)
+            // tombe dans les jours qui suivent la cloture et qu'il y a des
+            // rapports ces jours-la (cas Ouaco : cloture 30/11, fin le 01/12).
+            var arrKey = c.id + "|" + per.debut;
+            var prolongeJ = (!finChantier && per.finChoisie) ? ecartJoursVal(per.normaleFin, per.fin) : 0;
+            var arrModifiable = !finChantier && canEnvoyerValidationCli && (statut === "brouillon" || statut === "refuse") && !(v && v.facture_envoyee_at);
+            var arrSugg = null;
+            if (arrModifiable && !prolongeJ) {
+              var finFicheArr = String(c.dateFin || "").substring(0, 10);
+              if (finFicheArr > per.normaleFin && finFicheArr <= plusJoursVal(per.normaleFin, PROLONG_MAX_VAL)) {
+                var snapArr = computeSnapshotPreview(c, plusJoursVal(per.normaleFin, 1), finFicheArr);
+                var lgArr = (snapArr && snapArr.lignes) || [];
+                if (lgArr.length) arrSugg = { fin: finFicheArr, nb: lgArr.length, metrage: (snapArr.totaux && snapArr.totaux.metrage) || 0 };
+              }
+            }
+            var arrVisible = arrModifiable && (prolongeJ > 0 || !!arrSugg || arreteOuvert === arrKey);
+            var arrEnCours = arreteBusy === arrKey;
+            var blocArrete = arrVisible ? h("div", { style: { marginTop: 10, padding: "10px 12px", borderRadius: 8, border: "1px solid " + (prolongeJ ? "rgba(167,139,250,0.50)" : "rgba(129,140,248,0.30)"), background: prolongeJ ? "rgba(139,92,246,0.10)" : "rgba(99,102,241,0.07)", fontSize: 12.5 } },
+              h("div", { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" } },
+                h(Icon, { name: "calendar-plus", size: 14, color: prolongeJ ? "#c4b5fd" : "#a5b4fc" }),
+                h("strong", { style: { color: "#e5e7eb" } }, "Arreter ce releve au"),
+                h("select", { value: per.fin, disabled: arrEnCours,
+                  onChange: function(e) { poserArrete(c, moisSel, per, e.target.value === per.normaleFin ? null : e.target.value); },
+                  style: { background: "rgba(0,0,0,0.30)", border: "1px solid rgba(255,255,255,0.14)", borderRadius: 8, padding: "6px 10px", color: "#e5e7eb", fontSize: 12.5, fontFamily: "inherit", cursor: "pointer" } },
+                  (function() {
+                    var optsArr = [];
+                    for (var iA = 0; iA <= PROLONG_MAX_VAL; iA++) {
+                      var dA = plusJoursVal(per.normaleFin, iA);
+                      optsArr.push(h("option", { key: dA, value: dA }, fmtD(dA) + (iA === 0 ? "  -  cloture normale" : "  -  + " + iA + " j")));
+                    }
+                    return optsArr;
+                  })()),
+                arrEnCours ? h("span", { style: { color: "#a1a1aa" } }, "Enregistrement...") : null,
+                prolongeJ ? h("span", { style: pillStyle("rgba(139,92,246,0.16)", "rgba(167,139,250,0.50)", "#ddd6fe") }, "Prolonge de " + prolongeJ + " jour" + (prolongeJ > 1 ? "s" : "") + " (cloture normale : " + fmtD(per.normaleFin) + ")") : null,
+                prolongeJ && !arrEnCours ? h("span", { onClick: function() { poserArrete(c, moisSel, per, null); },
+                  style: { display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5, fontWeight: 700, color: "#a5b4fc", cursor: "pointer" } },
+                  h(Icon, { name: "undo-2", size: 12, color: "#a5b4fc" }), "Revenir a la cloture normale") : null
+              ),
+              arrSugg ? h("div", { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 8, color: "#c7d2fe" } },
+                h("span", null, "Fin du chantier le " + fmtD(arrSugg.fin) + " (fiche) : " + arrSugg.nb + " jour" + (arrSugg.nb > 1 ? "s" : "") + " de rapport juste apres la cloture (" + (Math.round(arrSugg.metrage * 10) / 10).toLocaleString("fr-FR") + " m)."),
+                h(Button, { variant: "secondary", disabled: arrEnCours, onClick: function() { poserArrete(c, moisSel, per, arrSugg.fin); } }, "Inclure dans ce releve")
+              ) : null,
+              prolongeJ ? h("div", { style: { marginTop: 8, color: "#a1a1aa" } },
+                "Le releve suivant de ce chantier repartira du " + fmtD(plusJoursVal(per.fin, 1)) + ". Le client signe un seul releve, une seule facture arrive dans Cortex-Facturation."
+                + (enCours ? " Envoi possible a partir du " + fmtD(plusJoursVal(per.fin, 1)) + " : le dernier jour doit etre saisi et verifie." : "")) : null
+            ) : null;
             return h("div", { key: "vc-" + c.id, style: { border: "1px solid rgba(255,255,255,0.07)", borderRadius: 10, padding: "12px 14px", marginBottom: 8, background: "rgba(0,0,0,0.20)" } },
               h("div", { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" } },
                 h("strong", { style: { fontSize: 13.5, color: "#e5e7eb" } }, c.titre, chantierClientBadge(c)),
-                h("span", { style: { fontSize: 11, color: "#818cf8", fontWeight: 700, whiteSpace: "nowrap" } }, per.label + (finChantier ? " - facturation en fin de chantier" : " (cloture " + (c.jourCloture || 25) + ")")),
+                h("span", { style: { fontSize: 11, color: "#818cf8", fontWeight: 700, whiteSpace: "nowrap" } }, per.label + (finChantier ? " - facturation en fin de chantier" : " (cloture " + (c.jourCloture || 25) + (prolongeJ ? " + " + prolongeJ + " j" : "") + ")")),
                 h("span", { style: { fontSize: 11.5, color: destOk ? "#a1a1aa" : "#fbbf24" } }, destAffiche),
                 h("span", { style: { fontSize: 12, color: "#a5b4fc", fontWeight: 700, marginLeft: "auto" } },
                   nbJours + " j - " + tot.metrage.toLocaleString("fr-FR") + " m - " + fmtHeuresMin(tot.heures) + (tot.attente ? " - " + fmtHeuresMin(tot.attente) + " facturables" : "")),
@@ -37089,6 +37228,7 @@
                 h(Icon, { name: "clock", size: 13, color: "#fde68a" }),
                 h("span", { style: { fontSize: 12, color: "#fde68a", fontWeight: 600 } }, "Imputation client en attente : le client a valide le releve mais n'a pas encore transmis sa repartition (BC, comptes). Elle s'affichera ici des reception - ne pas facturer avant.")
               ) : null,
+              blocArrete,
               h("div", { style: { display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" } },
                 h(Button, { variant: "secondary", onClick: function() {
                   setApercuVal({ chantier: c, periode: per, snapshot: snap, statut: statut, v: v });
@@ -37142,6 +37282,12 @@
                     envoyerValidation(c.id, moisSel, per.debut, true);
                   }
                 }, h(IconText, { icon: "send", size: 13 }, sending ? "Envoi..." : "Renvoyer pour validation (deja valide)")) : null,
+                // Choix d'une autre date d'arrete : discret tant qu'il n'y a ni
+                // prolongation ni suggestion (la plupart des cartes n'en ont pas besoin)
+                arrModifiable && !arrVisible ? h("span", { onClick: function() { setArreteOuvert(arrKey); },
+                  title: "Prolonger ce releve de quelques jours au-dela de la cloture (fin de chantier par exemple). Le releve suivant repartira du lendemain.",
+                  style: { display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11.5, fontWeight: 700, color: "#a5b4fc", cursor: "pointer", alignSelf: "center" } },
+                  h(Icon, { name: "calendar-plus", size: 12, color: "#a5b4fc" }), "Arreter a une autre date") : null,
                 !destOk && !enCours && destAide ? h("span", { style: { fontSize: 11.5, color: "#fbbf24", alignSelf: "center" } }, destAide) : null,
                 destOk && nbJours === 0 && statut === "brouillon" && !enCours ? h("span", { style: { fontSize: 11.5, color: "#71717a", alignSelf: "center" } }, "Aucun rapport sur la periode") : null
               )
