@@ -45217,22 +45217,30 @@
       var signalerLu = function(c, id) {
         id = parseInt(id, 10) || 0;
         if (!id || !c) return;
-        // Onglet cache / ecran verrouille : pas vraiment lu (repris au retour)
+        // Onglet cache, ecran verrouille ou fenetre en arriere-plan : pas
+        // vraiment lu (repris au retour, cf. surVisible)
         if (document.visibilityState && document.visibilityState !== "visible") return;
+        if (document.hasFocus && !document.hasFocus()) return;
         if ((luSignaleRef.current[c] || 0) >= id) return;
         luSignaleRef.current[c] = id;
         api("POST", null, { action: "lu", canal: c, id: id }).catch(function() {
           if (luSignaleRef.current[c] === id) luSignaleRef.current[c] = 0; // retente au prochain affichage
         });
       };
-      var setLastRead = function(c, id) {
+      var setLastReadLocal = function(c, id) {
         try {
           var m = lastReads(); m[c] = Math.max(m[c] || 0, id || 0);
           localStorage.setItem("wl_admin_chat_lastread", JSON.stringify(m));
         } catch (e) {}
+      };
+      var setLastRead = function(c, id) {
+        setLastReadLocal(c, id);
         // Lu pour le COMPTE seulement si ce fil est sous les yeux
         if (openRef.current && vueRef.current === "fil" && canalRef.current === c) signalerLu(c, id);
       };
+      // Pastille « non lu » : dernier message des AUTRES (son propre message,
+      // envoye d'un autre appareil, n'allume rien) ; ancien serveur : maxId
+      var maxNonLu = function(c) { return (c && c.maxAutre != null) ? (c.maxAutre || 0) : ((c && c.maxId) || 0); };
       var api = function(method, params, body) {
         return supabase.auth.getSession().then(function(s) {
           var tkn = s && s.data && s.data.session ? s.data.session.access_token : null;
@@ -45307,7 +45315,7 @@
           try { localStorage.setItem("wl_admin_chat_cache_boot", JSON.stringify(d)); } catch (eC) {}
           var lus = lastReads();
           var n = 0;
-          (d.canaux || []).forEach(function(c) { if ((c.maxId || 0) > (lus[c.canal] || 0)) n++; });
+          (d.canaux || []).forEach(function(c) { if (maxNonLu(c) > (lus[c.canal] || 0)) n++; });
           setBadge(n);
           setErrC("");
           // Menage : au plus 12 fils en cache (les plus actifs) - l'admin
@@ -45395,7 +45403,8 @@
           if (dl) signalerLu(canalRef.current, dl);
         };
         document.addEventListener("visibilitychange", surVisible);
-        return function() { document.removeEventListener("visibilitychange", surVisible); };
+        window.addEventListener("focus", surVisible);
+        return function() { document.removeEventListener("visibilitychange", surVisible); window.removeEventListener("focus", surVisible); };
       }, []);
       // Poll du fil ouvert (filet de securite, le broadcast fait l'instantane)
       useEffect(function() {
@@ -45471,7 +45480,7 @@
           if (d.message && (canalRef.current === cEnvoi || canalRef.current === d.canal)) {
             if (photoEnvoi && d.message.id) poserPhotoCache(d.message.id, photoEnvoi); // ma HD reste locale apres les re-fetchs
             setMsgs(function(prev) { return fusionnerMsgs(prev, [d.message]); });
-            setLastRead(d.canal || cEnvoi, d.message.id);
+            setLastReadLocal(d.canal || cEnvoi, d.message.id);
           }
         }).catch(function(e) {
           // Echec : le message revient dans la saisie, rien n'est perdu
@@ -45596,7 +45605,7 @@
         corpsPanneau = h("div", { style: { flex: 1, overflowY: "auto", padding: 10 } },
           errC ? h("div", { style: { padding: 10, fontSize: 12, color: "#fda4af" } }, errC) : null,
           convs.map(function(c) {
-            var nonLu = (c.maxId || 0) > (lus[c.canal] || 0);
+            var nonLu = maxNonLu(c) > (lus[c.canal] || 0);
             return h("div", { key: c.canal, onClick: function() { ouvrirConv(c.canal); },
               style: { display: "flex", alignItems: "center", gap: 10, padding: "9px 10px", borderRadius: 10, cursor: "pointer", border: "1px solid rgba(255,255,255,0.06)", background: "rgba(30,33,50,0.5)", marginBottom: 6 } },
               h("div", { style: { width: 32, height: 32, borderRadius: "50%", background: c.canal === "general" ? "linear-gradient(135deg,#06b6d4,#0891b2)" : "linear-gradient(135deg,#6366f1,#8b5cf6)", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800, fontSize: 11, color: "#fff", flexShrink: 0 } }, c.canal === "general" ? "#" : "DM"),
