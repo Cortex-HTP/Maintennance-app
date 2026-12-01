@@ -36995,7 +36995,8 @@
           fetch(EMPLOYES_API_BASE + "/api/send-validation-recap", {
             method: "POST",
             headers: { "Content-Type": "application/json", Authorization: "Bearer " + tkn },
-            body: JSON.stringify({ chantier_id: chantierId, mois: mois, force: force === true })
+            // force === "facture" : renvoi pour NOUVELLE SIGNATURE d'un releve deja facture (annule et remplace)
+            body: JSON.stringify({ chantier_id: chantierId, mois: mois, force: force === true, force_facture: force === "facture" })
           }).then(function(r) { return r.json().then(function(j) { return { ok: r.ok, j: j }; }); })
             .then(function(out) {
               setSendingValId(null);
@@ -37411,6 +37412,10 @@
             // reste 'valide') : action volontaire avec avertissement detaille, la
             // validation est annulee cote serveur.
             var renvoiApresValide = statut === "valide" && !enCours && !(v && v.facture_envoyee_at);
+            // Annule et remplace (2026-12-02) : releve DEJA FACTURE corrige -> le
+            // client re-signe ; la facture remplacante Cortex attend cette signature
+            // (releves factures par Cortex uniquement : fin >= 01/09/2026, coupure de la facturation)
+            var renvoiApresFacture = isAdmin && !enCours && String((v && v.periode_fin) || per.fin || "").substring(0, 10) >= "2026-09-01" && (statut === "facture" || (statut === "valide" && !!(v && v.facture_envoyee_at)));
             // ── Date d'arrete de CE releve ──
             // Modifiable tant que le releve n'est pas chez le client (brouillon
             // ou refuse) ; le serveur (/api/validation-arrete) refait tous les
@@ -37725,6 +37730,14 @@
                     envoyerValidation(c.id, moisSel, per.debut, true);
                   }
                 }, h(IconText, { icon: "send", size: 13 }, sending ? "Envoi..." : "Renvoyer pour validation (deja valide)")) : null,
+                renvoiApresFacture ? h(Button, {
+                  variant: "secondary",
+                  disabled: sending || !destOk,
+                  onClick: function() {
+                    if (!confirm("Ce releve a DEJA ETE FACTURE.\n\nA utiliser SEULEMENT si tu as corrige le releve (rapports) ET fait « Annule et remplace » sur la facture dans Cortex-Facturation.\n(Releve non modifie : corrige directement la facture remplacante dans Cortex, sans renvoi.)\n\nLe renvoi va :\n- archiver le releve signe actuel (preuve conservee)\n- annuler la validation, la signature et l'imputation (BC, comptes)\n- envoyer le releve CORRIGE au client avec un nouveau lien\n\nDans Cortex, la facture remplacante restera en attente jusqu'a la nouvelle signature, puis se remplira avec ce releve.\n\n" + c.titre + " - " + per.label + "\n\nConfirmer le renvoi ?")) return;
+                    envoyerValidation(c.id, moisSel, per.debut, "facture");
+                  }
+                }, h(IconText, { icon: "rotate-ccw", size: 13 }, sending ? "Envoi..." : "Renvoyer pour nouvelle signature (annule et remplace)")) : null,
                 // Choix d'une autre date d'arrete : discret tant qu'il n'y a ni
                 // prolongation ni suggestion (la plupart des cartes n'en ont pas besoin)
                 arrModifiable && !arrVisible ? h("span", { onClick: function() { setArreteOuvert(arrKey); },
