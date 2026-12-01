@@ -10433,6 +10433,92 @@
     }
 
     // ─── Ecran Validations (admin) ──────────────────────────────────
+    // ── Detail d'une decision de validation (2026-12-02, demande Tomy : « trop
+    // generaliste ») : enregistre dans le journal AU MOMENT de la decision
+    // (champs modifies avant -> apres, gamme cochee / ajoutee / temps, champs
+    // d'une creation). Les decisions anterieures n'ont que leur titre.
+    var VALID_DISPLAY_KEYS = {
+      equipement: ["Title", "Categorie", "Type", "Localisation", "Horametre", "KM", "Statut", "DateMiseEnService"],
+      intervention: ["Title", "Equipement", "Date_Intervention", "Technicien", "Statut_Intervention", "Type", "Temps_Arret", "Cout", "Horametre", "KM", "Plan", "Travaux_Effectues"],
+      plan: ["Title", "Frequence", "Description", "Equipements", "ProchainIntervention", "Statut"],
+      piece: ["Reference", "Designation", "Categorie", "Fournisseur", "PrixUnitaire", "Stock", "StockMin", "Emplacement", "Compatible"]
+    };
+    var VALID_KEY_LABELS = { Title: "Titre", Categorie: "Categorie", Type: "Type", Localisation: "Localisation", Horametre: "Horametre", KM: "KM", Statut: "Statut", DateMiseEnService: "Mise en service", Equipement: "Equipement", Date_Intervention: "Date", Technicien: "Technicien", Statut_Intervention: "Statut", Temps_Arret: "Temps arret", Cout: "Cout", Plan: "Plan", Travaux_Effectues: "Travaux", Frequence: "Frequence", Description: "Description", Equipements: "Equipements", ProchainIntervention: "Prochaine", Reference: "Reference", Designation: "Designation", Fournisseur: "Fournisseur", PrixUnitaire: "Prix u.", Stock: "Stock", StockMin: "Stock min", Emplacement: "Emplacement", Compatible: "Compatible" };
+    var VALID_KEYS_NUM = { Horametre: 1, KM: 1, Cout: 1, Temps_Arret: 1, PrixUnitaire: 1, Stock: 1, StockMin: 1 };
+    function valTxtCourt(v) {
+      if (v == null) return "";
+      if (typeof v === "object") { try { v = JSON.stringify(v); } catch (e) { v = String(v); } }
+      var t = String(v).replace(/\s+/g, " ").trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(t)) t = t.slice(8, 10) + "/" + t.slice(5, 7) + "/" + t.slice(0, 4);
+      return t.length > 110 ? t.slice(0, 107) + "..." : t;
+    }
+    function valFmtH(v) { var n = parseFloat(v) || 0; return (Math.round(n * 100) / 100).toLocaleString("fr-FR") + " h"; }
+    // Ecarts de gamme (etapes ET operations de sous-gamme, par id)
+    function valDiffGamme(avant, apres) {
+      var libDe = function(g) { return (g._sous && g._parentLabel ? g._parentLabel + " > " : "") + (String(g.label || "").trim() || String(g.pieceLabel || "").trim() || String(g.pieceRef || "").trim() || "Etape"); };
+      var parId = {}, vus = {}, out = [];
+      gammeEtapesAplaties(avant).forEach(function(g) { if (g && g.id != null) parId[String(g.id)] = g; });
+      gammeEtapesAplaties(apres).forEach(function(g) {
+        if (!g) return;
+        var o = g.id != null ? parId[String(g.id)] : null;
+        if (g.id != null) vus[String(g.id)] = true;
+        if (!o) { out.push(["ajout", libDe(g), g.done ? "faite" + (g.date ? " le " + valTxtCourt(g.date) : "") : "a faire"]); return; }
+        var infos = [];
+        if (!!g.done !== !!o.done) infos.push(g.done ? "faite" + (g.date ? " le " + valTxtCourt(g.date) : "") : "decochee");
+        if ((parseFloat(g.tempsH) || 0) !== (parseFloat(o.tempsH) || 0)) infos.push("temps " + valFmtH(o.tempsH) + " -> " + valFmtH(g.tempsH));
+        if (String(g.pieceRef || "") !== String(o.pieceRef || "")) infos.push("piece " + (o.pieceRef || "-") + " -> " + (g.pieceRef || "-"));
+        if ((parseFloat(g.quantite) || 0) !== (parseFloat(o.quantite) || 0)) infos.push("qte " + (parseFloat(o.quantite) || 0) + " -> " + (parseFloat(g.quantite) || 0));
+        if ((parseFloat(g.prixUnitaire) || 0) !== (parseFloat(o.prixUnitaire) || 0)) infos.push("prix " + (parseFloat(o.prixUnitaire) || 0).toLocaleString("fr-FR") + " -> " + (parseFloat(g.prixUnitaire) || 0).toLocaleString("fr-FR"));
+        if (String(g.label || "").trim() !== String(o.label || "").trim()) infos.push("renommee (avant : " + valTxtCourt(o.label) + ")");
+        if (infos.length) out.push([!!g.done !== !!o.done ? (g.done ? "coche" : "decoche") : "modif", libDe(g), infos.join(", ")]);
+      });
+      Object.keys(parId).forEach(function(k) { if (!vus[k]) out.push(["retrait", libDe(parId[k]), "retiree"]); });
+      return out;
+    }
+    function detailDecisionValidation(item) {
+      var d = (item && item.data) || {}, o = (item && item.originalData) || null;
+      var ent = item && item.entity, act = item && item.action;
+      var keys = VALID_DISPLAY_KEYS[ent] || [];
+      var lab = function(k) { return VALID_KEY_LABELS[k] || k; };
+      var res = { refId: d.Id != null ? d.Id : null, champs: [], creation: [], gamme: [], resume: "" };
+      if (ent === "tache") {
+        if (d.Motif) res.creation.push(["Motif", valTxtCourt(d.Motif)]);
+        if (d.Pour) res.creation.push(["Pour", d.Pour === "@bureau" ? "Tout le bureau" : valTxtCourt(d.Pour)]);
+        if (d.Par) res.creation.push(["Creee par", valTxtCourt(d.Par)]);
+        res.resume = "Suppression de tache" + (d.Motif ? " : " + valTxtCourt(d.Motif) : "");
+        return res;
+      }
+      if (act === "update" && o) {
+        keys.forEach(function(k) {
+          var av = valTxtCourt(o[k]), ap = valTxtCourt(d[k]);
+          var egal = VALID_KEYS_NUM[k] ? (parseFloat(o[k]) || 0) === (parseFloat(d[k]) || 0) : av === ap;
+          if (!egal) res.champs.push([lab(k), av || "-", ap || "-"]);
+        });
+        if (ent === "intervention") res.gamme = valDiffGamme(o.Gamme, d.Gamme);
+        var parts = res.champs.map(function(c) { return c[0].toLowerCase(); });
+        if (res.gamme.length) {
+          var nb = { coche: 0, ajout: 0, autre: 0 };
+          res.gamme.forEach(function(g) { if (g[0] === "coche") nb.coche++; else if (g[0] === "ajout") nb.ajout++; else nb.autre++; });
+          var pg = [];
+          if (nb.coche) pg.push(nb.coche + " cochee" + (nb.coche > 1 ? "s" : ""));
+          if (nb.ajout) pg.push(nb.ajout + " ajoutee" + (nb.ajout > 1 ? "s" : ""));
+          if (nb.autre) pg.push(nb.autre + " autre" + (nb.autre > 1 ? "s" : "") + " modif.");
+          parts.unshift("gamme (" + pg.join(", ") + ")");
+        }
+        res.resume = parts.length ? "Modification : " + parts.join(", ") : "Modification sans changement visible";
+      } else if (act === "add") {
+        keys.forEach(function(k) { if (k === "Title" || k === "Reference") return; var v = valTxtCourt(d[k]); if (v && v !== "0") res.creation.push([lab(k), v]); });
+        if (ent === "intervention" && Array.isArray(d.Gamme) && d.Gamme.length) res.creation.push(["Gamme", gammeEtapesAplaties(d.Gamme).length + " etape(s)"]);
+        res.resume = "Nouvelle demande" + (d.Equipement ? " : " + valTxtCourt(d.Equipement) : "") + (d.Type ? ", " + String(d.Type).toLowerCase() : "");
+      } else {
+        res.resume = act === "delete" ? "Suppression" : "Modification";
+      }
+      // Journal compact (stocke dans un seul parametre) : listes bornees
+      res.champs = res.champs.slice(0, 14);
+      res.creation = res.creation.slice(0, 14);
+      if (res.gamme.length > 15) { var reste = res.gamme.length - 14; res.gamme = res.gamme.slice(0, 14).concat([["modif", "...", "et " + reste + " autre(s) changement(s)"]]); }
+      return res;
+    }
     function EcranValidations({ onNavigate }) {
       var ctx = useAppData();
       var pending = ctx.pendingValidations || [];
@@ -10516,14 +10602,11 @@
         return h("input", { style: inputStyle, value: val || "", onChange: function(e) { updField(key, e.target.value); } });
       }
 
-      // Keys to display per entity
-      var displayKeys = {
-        equipement: ["Title", "Categorie", "Type", "Localisation", "Horametre", "KM", "Statut", "DateMiseEnService"],
-        intervention: ["Title", "Equipement", "Date_Intervention", "Technicien", "Statut_Intervention", "Type", "Temps_Arret", "Cout", "Horametre", "KM", "Plan", "Travaux_Effectues"],
-        plan: ["Title", "Frequence", "Description", "Equipements", "ProchainIntervention", "Statut"],
-        piece: ["Reference", "Designation", "Categorie", "Fournisseur", "PrixUnitaire", "Stock", "StockMin", "Emplacement", "Compatible"]
-      };
-      var keyLabels = { Title: "Titre", Categorie: "Categorie", Type: "Type", Localisation: "Localisation", Horametre: "Horametre", KM: "KM", Statut: "Statut", DateMiseEnService: "Mise en service", Equipement: "Equipement", Date_Intervention: "Date", Technicien: "Technicien", Statut_Intervention: "Statut", Temps_Arret: "Temps arret", Cout: "Cout", Plan: "Plan", Travaux_Effectues: "Travaux", Frequence: "Frequence", Description: "Description", Equipements: "Equipements", ProchainIntervention: "Prochaine", Reference: "Reference", Designation: "Designation", Fournisseur: "Fournisseur", PrixUnitaire: "Prix u.", Stock: "Stock", StockMin: "Stock min", Emplacement: "Emplacement", Compatible: "Compatible" };
+      // Keys to display per entity (constantes globales : aussi utilisees par le detail du journal)
+      var displayKeys = VALID_DISPLAY_KEYS;
+      var keyLabels = VALID_KEY_LABELS;
+      var _logOuvert = useState(null);
+      var logOuvert = _logOuvert[0], setLogOuvert = _logOuvert[1];
 
       var tabStyle = function(active) { return { padding: "10px 20px", background: active ? "linear-gradient(135deg, #6366f1 0%, #818cf8 100%)" : "rgba(255,255,255,0.05)", color: active ? "white" : "#a78bfa", borderRadius: 10, fontWeight: 600, cursor: "pointer", fontSize: 14, border: "1px solid " + (active ? "rgba(129,140,248,0.5)" : "rgba(255,255,255,0.08)"), boxShadow: active ? "0 8px 20px rgba(99,102,241,0.3), inset 0 1px 0 rgba(255,255,255,0.1)" : "none", transition: "all 0.2s", fontFamily: "inherit", display: "inline-flex", alignItems: "center", gap: 8 }; };
 
@@ -10590,16 +10673,63 @@
           h("h3", { style: { margin: "0 0 16px", fontSize: 16, fontWeight: 700 } }, h(IconText, { icon: "history", size: 16 }, "Decisions recentes")),
           log.length === 0 ? h("p", { style: { textAlign: "center", color: "#71717a", padding: 20 } }, "Aucune decision") :
           log.slice(0, 20).map(function(l) {
-            return h("div", { key: l.id, style: { display: "flex", gap: 12, padding: "12px 0", borderBottom: "1px solid rgba(255,255,255,0.04)", alignItems: "flex-start" } },
+            var ouvertL = logOuvert === l.id;
+            var det = l.detail || null;
+            // Intervention concernee (id enregistre, sinon titre) : etat actuel + bouton Ouvrir
+            var interL = l.entity === "intervention" ? (ctx.interventions || []).find(function(x) { return det && det.refId != null ? String(x.Id) === String(det.refId) : String(x.Title || "") === String(l.summary || ""); }) || null : null;
+            var lblDet = { fontSize: 10.5, fontWeight: 800, letterSpacing: 0.5, textTransform: "uppercase", color: "#71717a", margin: "2px 0 6px" };
+            var tdK = { padding: "5px 8px", borderBottom: "1px solid rgba(255,255,255,0.04)", width: 150, color: "#71717a", fontWeight: 600, fontSize: 12, textTransform: "uppercase", verticalAlign: "top" };
+            var tdV = { padding: "5px 8px", borderBottom: "1px solid rgba(255,255,255,0.04)", verticalAlign: "top", overflowWrap: "anywhere" };
+            var tagG = function(t) {
+              var c = t === "coche" ? ["#4ade80", "rgba(74,222,128,0.12)", "cochee"] : t === "ajout" ? ["#a5b4fc", "rgba(129,140,248,0.15)", "ajoutee"] : t === "decoche" ? ["#fda4af", "rgba(244,63,94,0.12)", "decochee"] : t === "retrait" ? ["#fda4af", "rgba(244,63,94,0.12)", "retiree"] : ["#fcd34d", "rgba(245,158,11,0.14)", "modifiee"];
+              return h("span", { style: { fontSize: 10, fontWeight: 800, padding: "1px 7px", borderRadius: 999, marginRight: 6, textTransform: "uppercase", color: c[0], background: c[1] } }, c[2]);
+            };
+            var panneauL = !ouvertL ? null : h("div", { style: { margin: "0 0 12px 28px", padding: "12px 14px", borderRadius: 10, background: "rgba(0,0,0,0.22)", border: "1px solid rgba(255,255,255,0.06)", fontSize: 13 } },
+              det ? h(React.Fragment, null,
+                det.creation && det.creation.length ? h("div", null,
+                  h("div", { style: lblDet }, l.entity === "tache" ? "Demande" : "Demande creee"),
+                  h("table", { style: { width: "100%", borderCollapse: "collapse" } }, h("tbody", null,
+                    det.creation.map(function(c, ci) { return h("tr", { key: "c" + ci }, h("td", { style: tdK }, c[0]), h("td", { style: tdV }, c[1])); })))) : null,
+                det.champs && det.champs.length ? h("div", null,
+                  h("div", { style: lblDet }, "Champs modifies"),
+                  h("table", { style: { width: "100%", borderCollapse: "collapse" } }, h("tbody", null,
+                    det.champs.map(function(c, ci) {
+                      return h("tr", { key: "m" + ci }, h("td", { style: tdK }, c[0]),
+                        h("td", { style: tdV },
+                          h("span", { style: { color: "#f87171", textDecoration: "line-through", marginRight: 6 } }, c[1]),
+                          h("span", { style: { color: "#71717a", marginRight: 6 } }, "\u2192"),
+                          h("span", { style: { color: "#4ade80", fontWeight: 700 } }, c[2])));
+                    })))) : null,
+                det.gamme && det.gamme.length ? h("div", { style: { marginTop: 8 } },
+                  h("div", { style: lblDet }, "Gamme"),
+                  det.gamme.map(function(g, gi) {
+                    return h("div", { key: "g" + gi, style: { padding: "2px 0" } }, tagG(g[0]), h("b", null, g[1]), h("span", { style: { color: "#a1a1aa" } }, " \u2014 " + g[2]));
+                  })) : null,
+                !(det.creation && det.creation.length) && !(det.champs && det.champs.length) && !(det.gamme && det.gamme.length) ? h("div", { style: { color: "#a1a1aa", fontStyle: "italic" } }, "Aucun changement visible sur les champs suivis.") : null
+              ) : h(React.Fragment, null,
+                h("div", { style: { color: "#a1a1aa", fontStyle: "italic" } }, "Detail non enregistre : decision anterieure au 02/12/2026 (seul le titre etait garde)."),
+                interL ? h("div", { style: { marginTop: 10 } },
+                  h("div", { style: lblDet }, "Etat actuel de l'intervention"),
+                  h("table", { style: { width: "100%", borderCollapse: "collapse" } }, h("tbody", null,
+                    [["Equipement", interL.Equipement], ["Statut actuel", interL.Statut_Intervention], ["Date", valTxtCourt(interL.Date_Intervention)], ["Type", interL.Type]].filter(function(x) { return !!x[1]; }).map(function(x, xi) {
+                      return h("tr", { key: "e" + xi }, h("td", { style: tdK }, x[0]), h("td", { style: tdV }, x[1]));
+                    })))) : null),
+              interL && onNavigate ? h("button", { type: "button", onClick: function(ev) { ev.stopPropagation(); onNavigate("interventions", Object.assign({}, interL)); }, style: { display: "inline-flex", alignItems: "center", gap: 6, marginTop: 10, padding: "6px 12px", borderRadius: 8, border: "1px solid rgba(129,140,248,0.4)", background: "rgba(99,102,241,0.15)", color: "#c7d2fe", fontSize: 12, fontWeight: 700, cursor: "pointer" } },
+                h(Icon, { name: "external-link", size: 13 }), "Ouvrir l'intervention") : null
+            );
+            return h(React.Fragment, { key: l.id },
+            h("div", { onClick: function() { setLogOuvert(ouvertL ? null : l.id); }, title: "Voir le detail", style: { display: "flex", gap: 12, padding: "12px 0", borderBottom: "1px solid rgba(255,255,255,0.04)", alignItems: "flex-start", cursor: "pointer" } },
+              h("span", { style: { color: "#71717a", marginTop: 1, flexShrink: 0, display: "inline-flex", transition: "transform 0.15s", transform: ouvertL ? "rotate(90deg)" : "none" } }, h(Icon, { name: "chevron-right", size: 16 })),
               h("span", { style: { width: 10, height: 10, borderRadius: "50%", background: l.decision === "approved" ? "#059669" : "#dc2626", marginTop: 5, flexShrink: 0 } }),
-              h("div", { style: { flex: 1 } },
+              h("div", { style: { flex: 1, minWidth: 0 } },
                 h("div", { style: { fontWeight: 600, fontSize: 14 } }, entityLabel(l.entity) + " \"" + l.summary + "\" " + (l.decision === "approved" ? "approuvee" : "refusee")),
+                det && det.resume ? h("div", { style: { fontSize: 12.5, color: "#a5b4fc", marginTop: 2 } }, det.resume) : null,
                 h("div", { style: { fontSize: 13, color: "#a1a1aa" } }, "Soumis par " + l.submittedBy + (l.reason ? " \u2014 Raison: " + l.reason : "")),
                 h("div", { style: { fontSize: 11, color: "#71717a" } },
                   (l.submittedAt ? "Soumis le " + formatDate(l.submittedAt) + " \u2014 " : "") + (l.decision === "approved" ? "Approuvee" : "Refusee") + " le " + formatDate(l.decidedAt))
               ),
-              h("span", { style: { display: "inline-flex", alignItems: "center", gap: 4, padding: "4px 10px", borderRadius: 20, fontSize: 12, fontWeight: 600, background: l.decision === "approved" ? "rgba(34,197,94,0.15)" : "rgba(244,63,94,0.15)", color: l.decision === "approved" ? "#86efac" : "#fda4af", border: "1px solid " + (l.decision === "approved" ? "rgba(34,197,94,0.3)" : "rgba(244,63,94,0.3)") } }, h(Icon, { name: l.decision === "approved" ? "check-circle" : "x-circle", size: 12 }), l.decision === "approved" ? "Approuvee" : "Refusee")
-            );
+              h("span", { style: { display: "inline-flex", alignItems: "center", gap: 4, padding: "4px 10px", borderRadius: 20, fontSize: 12, fontWeight: 600, background: l.decision === "approved" ? "rgba(34,197,94,0.15)" : "rgba(244,63,94,0.15)", color: l.decision === "approved" ? "#86efac" : "#fda4af", border: "1px solid " + (l.decision === "approved" ? "rgba(34,197,94,0.3)" : "rgba(244,63,94,0.3)"), whiteSpace: "nowrap" } }, h(Icon, { name: l.decision === "approved" ? "check-circle" : "x-circle", size: 12 }), l.decision === "approved" ? "Approuvee" : "Refusee")
+            ), panneauL);
           })
         )
       );
@@ -49495,7 +49625,9 @@
           setPendingValidationsRaw(function(prev) { return prev.filter(function(x) { return x.id !== pid; }); });
           removePendingStored(item, null);
           if (item.entity === "tache" && item.data) purgerDemandesTache(item.data.Id, pid);
-          var newLog = [{ id: Date.now(), action: item.action, entity: item.entity, summary: item.data.Title || item.data.Reference || "", submittedBy: item.submittedBy, submittedAt: item.submittedAt || null, decidedAt: new Date().toISOString(), decision: "approved" }].concat(validationLog);
+          var detA = null;
+          try { detA = detailDecisionValidation(item); } catch (eDet) { detA = null; }
+          var newLog = [{ id: Date.now(), action: item.action, entity: item.entity, summary: item.data.Title || item.data.Reference || "", submittedBy: item.submittedBy, submittedAt: item.submittedAt || null, decidedAt: new Date().toISOString(), decision: "approved", detail: detA }].concat(validationLog);
           setValidationLogRaw(newLog);
           saveLogToDb(newLog);
           if (!(optsA && optsA.silencieux)) showToast(item.entity === "tache" ? "Tâche supprimée" : "Modification approuvee");
@@ -49521,7 +49653,9 @@
         var newList = pendingValidations.filter(function(x) { return x.id !== pid; });
         setPendingValidationsRaw(newList);
         removePendingStored(item, newList);
-        var newLog = [{ id: Date.now(), action: item.action, entity: item.entity, summary: item.data.Title || item.data.Reference || "", submittedBy: item.submittedBy, submittedAt: item.submittedAt || null, decidedAt: new Date().toISOString(), decision: "rejected", reason: reason || "" }].concat(validationLog);
+        var detR = null;
+        try { detR = detailDecisionValidation(item); } catch (eDetR) { detR = null; }
+        var newLog = [{ id: Date.now(), action: item.action, entity: item.entity, summary: item.data.Title || item.data.Reference || "", submittedBy: item.submittedBy, submittedAt: item.submittedAt || null, decidedAt: new Date().toISOString(), decision: "rejected", reason: reason || "", detail: detR }].concat(validationLog);
         setValidationLogRaw(newLog);
         saveLogToDb(newLog);
         showToast(item.entity === "tache" ? "Suppression refusée : la tâche reste" : "Modification refusee");
