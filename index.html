@@ -661,6 +661,27 @@
       var diff = Math.round((d.getTime() - now.getTime()) / 86400000);
       return { date: dateStr, diffJours: diff, level: diff < 0 ? "overdue" : (diff <= 30 ? "soon" : "ok") };
     }
+    // ── Vehicules : PAS d'horametre, tout compteur se lit en KM (Tomy,
+    // 2026-12-02). Une valeur saisie « en heures » sur un vehicule est en
+    // realite son kilometrage (ex. demande terrain « Compteur (km) » rangee
+    // dans la colonne horametre, recopiee en heures a la planification).
+    // (meme regle que l'APP Employes : categorie vl, ou type vehicule/vl/camion)
+    function eqSansHeures(eq) { return !!eq && (eq.Categorie === "Vehicule" || /vehicule|vl|camion/i.test(eq.Type || "")); }
+    // Copie de {Horametre, KM} ramenee en km : l'horametre passe dans KM si KM
+    // est vide, puis il est vide (jamais d'heures sur un vehicule).
+    function compteurEnKm(o) {
+      if (!o || o.Horametre === "" || o.Horametre == null) return o;
+      var hv = parseFloat(o.Horametre) || 0;
+      var n = Object.assign({}, o, { Horametre: "" });
+      if (hv > 0 && !((parseFloat(o.KM) || 0) > 0)) n.KM = String(hv);
+      return n;
+    }
+    // Meme chose si l'equipement de l'objet (EquipementId, sinon code) est un vehicule
+    function compteurVehiculeEnKm(equipements, o) {
+      if (!o) return o;
+      var eqV = (equipements || []).find(function(e) { return o.EquipementId ? String(e.Id) === String(o.EquipementId) : (!!o.Equipement && e.Title === o.Equipement); });
+      return eqSansHeures(eqV) ? compteurEnKm(o) : o;
+    }
     // Helper : parse une description Supabase qui peut contenir du JSON ou du texte brut
     function parseDescExtra(raw) {
       if (!raw) return { _text: "" };
@@ -3038,6 +3059,7 @@
         else if (matchK) { freqVal = parseInt(matchK[1]); freqType = "km"; }
         else return;
         if (freqVal === 0) return;
+        if (freqType === "h" && eqSansHeures(eq)) return; // vehicule : pas d'heures
         var currentVal = freqType === "h" ? horam : km;
         var baseVal = freqType === "h" ? baseEntretienPlan(baseH, eq.DernierEntretienGamme, freqVal) : baseKM;
         // Multiples ronds : TOUTE intervention preventive Terminee de
@@ -3096,6 +3118,7 @@
         else if (matchK) { freqVal = parseInt(matchK[1]); freqType = "km"; }
         else return;
         if (freqVal === 0) return;
+        if (freqType === "h" && eqSansHeures(eq)) return; // vehicule : pas d'heures
         var currentVal = freqType === "h" ? horam : km;
         var baseVal = freqType === "h" ? baseEntretienPlan(baseH, eq.DernierEntretienGamme, freqVal) : baseKM;
         var planInts = interventions.filter(function(i) {
@@ -4461,6 +4484,7 @@
           if (matchH) { freqVal = parseInt(matchH[1]); freqType = "h"; }
           else if (matchK) { freqVal = parseInt(matchK[1]); freqType = "km"; }
           if (freqVal === 0) return;
+          if (freqType === "h" && eqSansHeures(eq)) return; // vehicule : pas d'heures
           var currentVal = freqType === "h" ? horam : km;
           var baseVal = freqType === "h" ? baseEntretienPlan(baseH, eq.DernierEntretienGamme, freqVal) : baseKM;
           var planInts = interventions.filter(function(i) {
@@ -4727,7 +4751,7 @@
                 h("div", { style: { display: "flex", gap: 12, alignItems: "center" } },
                   h("div", { style: { fontSize: 12, textAlign: "right" } },
                     h("div", { style: { fontWeight: 600, color: "#e5e7eb" } }, eq.Type),
-                    h("div", { style: { color: "#a1a1aa", fontSize: 11 } }, "H: " + fmtNum(eq.Horametre))),
+                    h("div", { style: { color: "#a1a1aa", fontSize: 11 } }, (eqSansHeures(eq) ? "KM: " + fmtNum(eq.KM) : "H: " + fmtNum(eq.Horametre)))),
                   h(StatusBadge, { status: eq.Statut }))); }))),
         h("div", { style: { display: "flex", gap: 12, marginTop: 24, flexWrap: "wrap" } },
           h(Button, { onClick: () => onNavigate("interventions") }, h(IconText, { icon: "wrench", size: 14 }, "Nouvelle intervention")),
@@ -4876,7 +4900,8 @@
     function InterventionForm({ editItem, onDone }) {
       const { equipements, plans, pieces, piecesEquipements, addIntervention, updateIntervention, addReleve, parametres } = useAppData();
       const techniciens = useParams("technicien");
-      const [f, setF] = useState(editItem || { Title: "", Equipement: "", Date_Intervention: localISODate(), Technicien: "", Statut_Intervention: "Planifiee", Travaux_Effectues: "", Temps_Arret: "", Cout: "", Plan: "", Horametre: "", KM: "", Type: "Preventive", Gamme: [], Source: "admin", MecanicienCode: "", DescriptionProbleme: "", DureeHeures: "", Urgence: "normale", TauxHoraireApplique: 0, PiecesUtilisees: [], Photos: [] });
+      // Vehicule : une ancienne saisie « en heures » s'ouvre directement en km
+      const [f, setF] = useState(function() { return compteurVehiculeEnKm(equipements, editItem || { Title: "", Equipement: "", Date_Intervention: localISODate(), Technicien: "", Statut_Intervention: "Planifiee", Travaux_Effectues: "", Temps_Arret: "", Cout: "", Plan: "", Horametre: "", KM: "", Type: "Preventive", Gamme: [], Source: "admin", MecanicienCode: "", DescriptionProbleme: "", DureeHeures: "", Urgence: "normale", TauxHoraireApplique: 0, PiecesUtilisees: [], Photos: [] }); });
 
       // Liste des mecaniciens sous-traitants disponibles (depuis personnel_data)
       const mecaniciens = (function() {
@@ -4894,6 +4919,8 @@
       const [saving, setSaving] = useState(false);
       const [iaGammeLoading, setIaGammeLoading] = useState(false);
       const upd = (k, v) => setF((p) => ({ ...p, [k]: v }));
+      // Vehicule : pas de champ horametre, le compteur est en km
+      var vlForm = eqSansHeures((equipements || []).find(function(e) { return f.EquipementId ? String(e.Id) === String(f.EquipementId) : (!!f.Equipement && e.Title === f.Equipement); }));
       // Genere la gamme d'operations a partir du Commentaire (ou de la description)
       // via l'IA Claude (endpoint serveur /api/gamme-from-text). Reception d'une demande.
       async function genererGammeIA(silent) {
@@ -5075,9 +5102,12 @@
           // greatest() rendait toute faute de frappe irreversible.
           var hmNum = parseFloat(f.Horametre) || 0;
           var kmNum = parseFloat(f.KM) || 0;
-          var valeursCompteurChangees = !editItem
-            || hmNum !== (parseFloat(editItem.Horametre) || 0)
-            || kmNum !== (parseFloat(editItem.KM) || 0);
+          // (comparaison dans la meme unite : une ancienne saisie vehicule
+          // « en heures » ouverte en km n'est pas un nouveau releve)
+          var refCpt = editItem ? compteurVehiculeEnKm(equipements, editItem) : null;
+          var valeursCompteurChangees = !refCpt
+            || hmNum !== (parseFloat(refCpt.Horametre) || 0)
+            || kmNum !== (parseFloat(refCpt.KM) || 0);
           if (!estInterAuto && (hmNum > 0 || kmNum > 0) && valeursCompteurChangees) {
             await addReleve({ Equipement: f.Equipement, Date: f.Date_Intervention, Horametre: f.Horametre || "0", KM: f.KM || "0", Technicien: f.Technicien || "" });
           }
@@ -5096,7 +5126,7 @@
             // Le changement de machine met a jour Equipement ET EquipementId :
             // interventionToDb priorise EquipementId, donc sans ca le changement
             // etait silencieusement ignore en base.
-            h(FormField, { label: "Equipement" }, h("select", { style: selectStyle, value: f.Equipement, onChange: (e) => { var titEq = e.target.value; var eqSel = equipements.find(function(x) { return x.Title === titEq; }); setF(function(prev) { return Object.assign({}, prev, { Equipement: titEq, EquipementId: eqSel ? eqSel.Id : null }); }); } },
+            h(FormField, { label: "Equipement" }, h("select", { style: selectStyle, value: f.Equipement, onChange: (e) => { var titEq = e.target.value; var eqSel = equipements.find(function(x) { return x.Title === titEq; }); setF(function(prev) { var nxEq = Object.assign({}, prev, { Equipement: titEq, EquipementId: eqSel ? eqSel.Id : null }); if (eqSansHeures(eqSel)) nxEq.Horametre = ""; return nxEq; }); } },
               h("option", { value: "" }, "-- Selectionner --"),
               sortByField(equipements, "Title").map((eq) => h("option", { key: eq.Id, value: eq.Title }, eq.Title + " \u2014 " + eq.Nom)))),
             h(FormField, { label: "Date d'intervention" }, h("input", { type: "date", style: inputStyle, value: f.Date_Intervention, onChange: (e) => upd("Date_Intervention", e.target.value) })),
@@ -5126,7 +5156,7 @@
               ["Preventive", "Curative"].map((t) => h("option", { key: t, value: t }, t)))),
             h(FormField, { label: "Temps d'arret" }, h("input", { style: inputStyle, value: f.Temps_Arret, onChange: (e) => upd("Temps_Arret", e.target.value), placeholder: "Ex: 2h30" })),
             h(FormField, { label: "Cout (XPF)" }, h("input", { type: "number", style: inputStyle, value: f.Cout, onChange: (e) => upd("Cout", e.target.value), placeholder: "0" })),
-            h(FormField, { label: "Horametre (h)" }, h("input", { type: "number", style: inputStyle, value: f.Horametre, onChange: (e) => upd("Horametre", e.target.value), placeholder: "0" })),
+            vlForm ? null : h(FormField, { label: "Horametre (h)" }, h("input", { type: "number", style: inputStyle, value: f.Horametre, onChange: (e) => upd("Horametre", e.target.value), placeholder: "0" })),
             h(FormField, { label: "Kilometrage (km)" }, h("input", { type: "number", style: inputStyle, value: f.KM, onChange: (e) => upd("KM", e.target.value), placeholder: "0" })),
             h(FormField, { label: "Plan de maintenance" }, h(SearchableSelect, {
               value: f.Plan || "",
@@ -5461,10 +5491,10 @@
             typesDispos.length === 0 ? h("option", { value: "" }, "(aucun, ajoutez dans Parametres)") : typesDispos.map((x) => h("option", { key: x, value: x }, x)))),
           h(FormField, { label: "Localisation" }, h("select", { style: selectStyle, value: f.Localisation, onChange: (e) => upd("Localisation", e.target.value) },
             h("option", { value: "" }, "--"), localisations.map((x) => h("option", { key: x, value: x }, x)))),
-          h(FormField, { label: "Horametre (h)" + (horametreEditable ? "" : " (admin)") }, h("input", { type: "number", style: horametreEditable ? inputStyle : lockedInput, value: f.Horametre, onChange: (e) => upd("Horametre", e.target.value), readOnly: !horametreEditable, title: horametreEditable ? "" : "Reserve a l'admin. Utilisez un releve pour mettre a jour." })),
+          f.Categorie === "Vehicule" ? null : h(FormField, { label: "Horametre (h)" + (horametreEditable ? "" : " (admin)") }, h("input", { type: "number", style: horametreEditable ? inputStyle : lockedInput, value: f.Horametre, onChange: (e) => upd("Horametre", e.target.value), readOnly: !horametreEditable, title: horametreEditable ? "" : "Reserve a l'admin. Utilisez un releve pour mettre a jour." })),
           h(FormField, { label: "Kilometrage (km)" + (horametreEditable ? "" : " (admin)") }, h("input", { type: "number", style: horametreEditable ? inputStyle : lockedInput, value: f.KM, onChange: (e) => upd("KM", e.target.value), readOnly: !horametreEditable, title: horametreEditable ? "" : "Reserve a l'admin. Utilisez un releve pour mettre a jour." })),
-          h(FormField, { label: "Dernier entretien H (h)" }, h("input", { type: "number", style: inputStyle, value: f.DernierEntretienH, onChange: (e) => upd("DernierEntretienH", e.target.value), placeholder: "Ex: 4800", title: "Horametre du dernier entretien connu avant l'application" })),
-          h(FormField, { label: "Derniere vidange effectuee (laquelle ?)" }, h("select", { style: selectStyle, value: f.DernierEntretienGamme || "", onChange: (e) => upd("DernierEntretienGamme", e.target.value), title: "Quelle visite a ete faite au dernier entretien H ? La gamme choisie (et les plus petites) sont faites a cet horametre ; les plus grosses sont creditees du jalon rond precedent (ex. vidange 250H a 2250 : la 500H est due au jalon 2500 et comprend la 250H)." },
+          f.Categorie === "Vehicule" ? null : h(FormField, { label: "Dernier entretien H (h)" }, h("input", { type: "number", style: inputStyle, value: f.DernierEntretienH, onChange: (e) => upd("DernierEntretienH", e.target.value), placeholder: "Ex: 4800", title: "Horametre du dernier entretien connu avant l'application" })),
+          f.Categorie === "Vehicule" ? null : h(FormField, { label: "Derniere vidange effectuee (laquelle ?)" }, h("select", { style: selectStyle, value: f.DernierEntretienGamme || "", onChange: (e) => upd("DernierEntretienGamme", e.target.value), title: "Quelle visite a ete faite au dernier entretien H ? La gamme choisie (et les plus petites) sont faites a cet horametre ; les plus grosses sont creditees du jalon rond precedent (ex. vidange 250H a 2250 : la 500H est due au jalon 2500 et comprend la 250H)." },
             h("option", { value: "" }, "Je ne sais pas"),
             gammesH.map((g) => h("option", { key: g, value: String(g) }, (g === gammesH[0] ? "Vidange " : "Visite ") + g + "H")))),
           h(FormField, { label: "Dernier entretien KM" }, h("input", { type: "number", style: inputStyle, value: f.DernierEntretienKM, onChange: (e) => upd("DernierEntretienKM", e.target.value), placeholder: "Ex: 45000", title: "Kilometrage du dernier entretien connu avant l'application" })),
@@ -5476,7 +5506,7 @@
           h(FormField, { label: "Numero de serie" }, h("input", { type: "text", style: inputStyle, value: f.NumeroSerie || "", onChange: (e) => upd("NumeroSerie", e.target.value), placeholder: "Ex: SN-12345-AB" })),
           h(FormField, { label: "Annee" }, h("input", { type: "number", min: 1900, max: 2100, style: inputStyle, value: f.Annee || "", onChange: (e) => upd("Annee", e.target.value), placeholder: "Ex: 2024" })),
           (f.Categorie === "Vehicule" ? h(FormField, { label: "Prochain controle technique" }, h("input", { type: "date", style: inputStyle, value: f.ProchainControleTechnique || "", onChange: (e) => upd("ProchainControleTechnique", e.target.value) })) : null)),
-        !horametreEditable && h("p", { style: { fontSize: 12, color: "#a1a1aa", marginTop: 8, fontStyle: "italic" } }, h("span", { style: { display: "inline-flex", alignItems: "center", gap: 6 } }, h(Icon, { name: "lock", size: 12, color: "#a1a1aa" }), "Les champs Horametre et Kilometrage sont modifiables uniquement par l'admin. Utilisez la fonction \"+ Releve H/KM\" pour enregistrer une nouvelle valeur.")),
+        !horametreEditable && h("p", { style: { fontSize: 12, color: "#a1a1aa", marginTop: 8, fontStyle: "italic" } }, h("span", { style: { display: "inline-flex", alignItems: "center", gap: 6 } }, h(Icon, { name: "lock", size: 12, color: "#a1a1aa" }), f.Categorie === "Vehicule" ? "Le kilometrage est modifiable uniquement par l'admin. Utilisez la fonction \"+ Releve KM\" pour enregistrer une nouvelle valeur." : "Les champs Horametre et Kilometrage sont modifiables uniquement par l'admin. Utilisez la fonction \"+ Releve H/KM\" pour enregistrer une nouvelle valeur.")),
         h("div", { style: { display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 20 } },
           h(Button, { variant: "secondary", onClick: onCancel, disabled: saving }, "Annuler"),
           h(Button, { onClick: submit, disabled: saving }, saving ? "Enregistrement..." : h(IconText, { icon: "save", size: 14 }, "Enregistrer"))));
@@ -5624,6 +5654,8 @@
       const dernierReleve = eqReleves.length > 0 ? eqReleves[0] : null;
       const hmActuel = dernierReleve ? Math.max(parseFloat(dernierReleve.Horametre) || 0, parseFloat(eq.Horametre) || 0) : parseFloat(eq.Horametre) || 0;
       const kmActuel = dernierReleve ? Math.max(parseFloat(dernierReleve.KM) || 0, parseFloat(eq.KM) || 0) : parseFloat(eq.KM) || 0;
+      // Vehicule : aucune donnee en heures, tout compteur en km
+      const vlFiche = eqSansHeures(eq);
       const preventives = eqInterventions.filter((i) => i.Type === "Preventive");
       const curatives = eqInterventions.filter((i) => i.Type === "Curative");
       const coutTotal = eqInterventions.reduce((a, i) => a + (parseFloat(i.Cout) || 0), 0);
@@ -5664,7 +5696,7 @@
       const histReleves = eqReleves.concat(relevesTerrainMapped).sort(function(a, b) { return String(b.Date || "").localeCompare(String(a.Date || "")); });
 
       const submitReleve = async () => {
-        if (!newReleve.Horametre && !newReleve.KM) return alert("Renseignez au moins l'horametre ou le kilometrage");
+        if (!newReleve.Horametre && !newReleve.KM) return alert(vlFiche ? "Renseignez le kilometrage" : "Renseignez au moins l'horametre ou le kilometrage");
         setSaving(true);
         try {
           await addReleve({ ...newReleve, Equipement: eq.Title, EquipementId: eq.Id });
@@ -5743,7 +5775,7 @@
             });
           } }, h(IconText, { icon: "wrench", size: 14 }, "Nouvelle intervention")),
           h(Button, { variant: "secondary", onClick: function() { exporterTravauxExcel(interventions, pieces, { eq: eq }); }, title: "Exporter les travaux a faire de cette machine + les consommables a acheter (Excel)" }, h(IconText, { icon: "file-down", size: 14 }, "Export (Excel)")),
-          h(Button, { variant: "secondary", onClick: () => setShowReleveModal(true) }, "+ Releve H/KM")) }),
+          h(Button, { variant: "secondary", onClick: () => setShowReleveModal(true) }, vlFiche ? "+ Releve KM" : "+ Releve H/KM")) }),
         visitesDues > 0 && h("div", { style: { background: "rgba(244, 63, 94, 0.10)", border: "1px solid rgba(244, 63, 94, 0.3)", color: "#fda4af", padding: "12px 16px", borderRadius: 10, marginBottom: 16, fontWeight: 600, display: "flex", alignItems: "center", gap: 10 } },
           h(Icon, { name: "bell-ring", size: 20, color: "#fda4af" }),
           visitesDues + " visite" + (visitesDues > 1 ? "s" : "") + " preventive" + (visitesDues > 1 ? "s" : "") + " a declencher sur cet equipement"),
@@ -5781,7 +5813,7 @@
           h(Card, null,
             h("h3", { style: { margin: "0 0 16px", fontSize: 16, fontWeight: 700, color: "#fafafa" } }, "Informations generales"),
             h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 260px), 1fr))", gap: 12 } },
-              [["Code", eq.Title], ["Categorie", eq.Categorie || "Engin"], ["Type", eq.Type], ["Marque", eq.Marque || "\u2014"], ["Modele", eq.Modele || "\u2014"], ["Numero de serie", eq.NumeroSerie || "\u2014"], ["Annee", eq.Annee || "\u2014"], ["Localisation", eq.Localisation || "\u2014"], ["Horametre", fmtNum(hmActuel) + " h"], ["KM", fmtNum(kmActuel) + " km"], ["Dernier entretien H", eq.DernierEntretienH ? fmtNum(eq.DernierEntretienH) + " h" + (parseFloat(eq.DernierEntretienGamme) > 0 ? " (vidange " + parseFloat(eq.DernierEntretienGamme) + "H)" : "") : "\u2014"], ["Dernier entretien KM", eq.DernierEntretienKM ? fmtNum(eq.DernierEntretienKM) + " km" : "\u2014"], ["Mise en service", eq.DateMiseEnService || "\u2014"]].map(([label, val]) =>
+              [["Code", eq.Title], ["Categorie", eq.Categorie || "Engin"], ["Type", eq.Type], ["Marque", eq.Marque || "\u2014"], ["Modele", eq.Modele || "\u2014"], ["Numero de serie", eq.NumeroSerie || "\u2014"], ["Annee", eq.Annee || "\u2014"], ["Localisation", eq.Localisation || "\u2014"], ["Horametre", fmtNum(hmActuel) + " h"], ["KM", fmtNum(kmActuel) + " km"], ["Dernier entretien H", eq.DernierEntretienH ? fmtNum(eq.DernierEntretienH) + " h" + (parseFloat(eq.DernierEntretienGamme) > 0 ? " (vidange " + parseFloat(eq.DernierEntretienGamme) + "H)" : "") : "\u2014"], ["Dernier entretien KM", eq.DernierEntretienKM ? fmtNum(eq.DernierEntretienKM) + " km" : "\u2014"], ["Mise en service", eq.DateMiseEnService || "\u2014"]].filter(function(x) { return !vlFiche || (x[0] !== "Horametre" && x[0] !== "Dernier entretien H"); }).map(([label, val]) =>
                 h("div", { key: label },
                   h("div", { style: { fontSize: 11, color: "#71717a", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em" } }, label),
                   h("div", { style: { fontSize: 15, fontWeight: 600, color: "#fafafa", marginTop: 2 } }, val)))),
@@ -5796,20 +5828,23 @@
         // Carnet de bord (MTBF + prediction + top consommables)
         (function() {
           // Curatives triees par horametre (sinon par date)
-          var curatTri = curatives.slice().filter(function(i) { return i.Horametre != null && i.Horametre !== ""; }).sort(function(a, b) {
-            var ha = parseFloat(a.Horametre) || 0, hb = parseFloat(b.Horametre) || 0;
-            return ha - hb;
+          // Vehicule : compteur en KM (repli : ancienne saisie rangee en horametre)
+          var cptPanne = function(i) { return vlFiche ? (parseFloat(i.KM) || parseFloat(i.Horametre) || 0) : (parseFloat(i.Horametre) || 0); };
+          var uCpt = vlFiche ? "km" : "h";
+          var cptActuel = vlFiche ? kmActuel : hmActuel;
+          var curatTri = curatives.slice().filter(function(i) { return vlFiche ? cptPanne(i) > 0 : (i.Horametre != null && i.Horametre !== ""); }).sort(function(a, b) {
+            return cptPanne(a) - cptPanne(b);
           });
           var ecarts = [];
           for (var k = 1; k < curatTri.length; k++) {
-            var dh = (parseFloat(curatTri[k].Horametre) || 0) - (parseFloat(curatTri[k-1].Horametre) || 0);
+            var dh = cptPanne(curatTri[k]) - cptPanne(curatTri[k-1]);
             if (dh > 0) ecarts.push(dh);
           }
           var mtbf = ecarts.length > 0 ? Math.round(ecarts.reduce(function(s, x) { return s + x; }, 0) / ecarts.length) : null;
           var derCurative = curatTri.length > 0 ? curatTri[curatTri.length - 1] : null;
-          var nextPredicted = mtbf && derCurative ? (parseFloat(derCurative.Horametre) || 0) + mtbf : null;
-          var heuresRestantes = nextPredicted != null ? nextPredicted - hmActuel : null;
-          var coutParHeureMachine = hmActuel > 0 ? Math.round(coutTotal / hmActuel) : 0;
+          var nextPredicted = mtbf && derCurative ? cptPanne(derCurative) + mtbf : null;
+          var heuresRestantes = nextPredicted != null ? nextPredicted - cptActuel : null;
+          var coutParHeureMachine = cptActuel > 0 ? Math.round(coutTotal / cptActuel) : 0;
           var totalInt = preventives.length + curatives.length;
           var ratioPrev = totalInt > 0 ? Math.round((preventives.length / totalInt) * 100) : 0;
 
@@ -5833,7 +5868,7 @@
 
           // Couleur statut prediction
           var predColor = "#fde68a", predBg = "rgba(251,191,36,0.10)", predBorder = "rgba(251,191,36,0.30)";
-          if (heuresRestantes != null && heuresRestantes <= 50) { predColor = "#fda4af"; predBg = "rgba(244,63,94,0.12)"; predBorder = "rgba(244,63,94,0.35)"; }
+          if (heuresRestantes != null && heuresRestantes <= (vlFiche ? 1000 : 50)) { predColor = "#fda4af"; predBg = "rgba(244,63,94,0.12)"; predBorder = "rgba(244,63,94,0.35)"; }
 
           return h(Card, { style: { marginBottom: 20 } },
             h("h3", { style: { margin: "0 0 16px", fontSize: 16, fontWeight: 700, color: "#fafafa", display: "flex", alignItems: "center", gap: 10 } },
@@ -5843,8 +5878,8 @@
             h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 180px), 1fr))", gap: 12, marginBottom: 16 } },
               h("div", { style: { padding: 14, background: "rgba(99,102,241,0.10)", border: "1px solid rgba(99,102,241,0.25)", borderRadius: 10 } },
                 h("div", { style: { fontSize: 10.5, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: 0.5, fontWeight: 600 } }, "MTBF"),
-                h("div", { style: { fontSize: 22, fontWeight: 800, color: "#a5b4fc", marginTop: 4 } }, mtbf != null ? fmtNum(mtbf) + " h" : "N/A"),
-                h("div", { style: { fontSize: 11, color: "#71717a", marginTop: 2 } }, mtbf != null ? "Heures moyennes entre 2 pannes" : "Pas assez de pannes datees")
+                h("div", { style: { fontSize: 22, fontWeight: 800, color: "#a5b4fc", marginTop: 4 } }, mtbf != null ? fmtNum(mtbf) + " " + uCpt : "N/A"),
+                h("div", { style: { fontSize: 11, color: "#71717a", marginTop: 2 } }, mtbf != null ? (vlFiche ? "Km moyens entre 2 pannes" : "Heures moyennes entre 2 pannes") : "Pas assez de pannes datees")
               ),
               h("div", { style: { padding: 14, background: "rgba(34,197,94,0.10)", border: "1px solid rgba(34,197,94,0.25)", borderRadius: 10 } },
                 h("div", { style: { fontSize: 10.5, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: 0.5, fontWeight: 600 } }, "Ratio preventif"),
@@ -5852,14 +5887,14 @@
                 h("div", { style: { fontSize: 11, color: "#71717a", marginTop: 2 } }, preventives.length + " preventif / " + curatives.length + " curatif")
               ),
               h("div", { style: { padding: 14, background: "rgba(245,158,11,0.10)", border: "1px solid rgba(245,158,11,0.25)", borderRadius: 10 } },
-                h("div", { style: { fontSize: 10.5, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: 0.5, fontWeight: 600 } }, "Cout par heure machine"),
-                h("div", { style: { fontSize: 22, fontWeight: 800, color: "#fcd34d", marginTop: 4 } }, fmtNum(coutParHeureMachine) + " F/h"),
+                h("div", { style: { fontSize: 10.5, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: 0.5, fontWeight: 600 } }, vlFiche ? "Cout par km" : "Cout par heure machine"),
+                h("div", { style: { fontSize: 22, fontWeight: 800, color: "#fcd34d", marginTop: 4 } }, fmtNum(coutParHeureMachine) + (vlFiche ? " F/km" : " F/h")),
                 h("div", { style: { fontSize: 11, color: "#71717a", marginTop: 2 } }, fmtMoney(coutTotal) + " total")
               ),
               derCurative ? h("div", { style: { padding: 14, background: "rgba(244,63,94,0.10)", border: "1px solid rgba(244,63,94,0.25)", borderRadius: 10 } },
                 h("div", { style: { fontSize: 10.5, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: 0.5, fontWeight: 600 } }, "Derniere panne"),
                 h("div", { style: { fontSize: 18, fontWeight: 800, color: "#fda4af", marginTop: 4 } }, derCurative.Date_Intervention || "-"),
-                h("div", { style: { fontSize: 11, color: "#71717a", marginTop: 2 } }, derCurative.Horametre ? "a " + fmtNum(parseFloat(derCurative.Horametre)) + " h" : "")
+                h("div", { style: { fontSize: 11, color: "#71717a", marginTop: 2 } }, cptPanne(derCurative) > 0 ? "a " + fmtNum(cptPanne(derCurative)) + " " + uCpt : "")
               ) : null
             ),
             // Bandeau prediction
@@ -5870,12 +5905,12 @@
               h("div", { style: { flex: 1 } },
                 h("div", { style: { fontSize: 14, fontWeight: 700, color: "#fafafa" } },
                   heuresRestantes > 0
-                    ? "Prochaine panne probable dans " + fmtNum(Math.round(heuresRestantes)) + " h (horametre ~ " + fmtNum(Math.round(nextPredicted)) + ")"
-                    : "Au-dela de la MTBF moyenne (+" + fmtNum(Math.round(-heuresRestantes)) + " h)"
+                    ? "Prochaine panne probable dans " + fmtNum(Math.round(heuresRestantes)) + " " + uCpt + " (" + (vlFiche ? "compteur" : "horametre") + " ~ " + fmtNum(Math.round(nextPredicted)) + ")"
+                    : "Au-dela de la MTBF moyenne (+" + fmtNum(Math.round(-heuresRestantes)) + " " + uCpt + ")"
                 ),
                 h("div", { style: { fontSize: 11.5, color: "#cbd5e1", marginTop: 3 } },
                   heuresRestantes > 0
-                    ? "Base sur la MTBF de " + fmtNum(mtbf) + " h observee. Considere planifier une visite preventive avant."
+                    ? "Base sur la MTBF de " + fmtNum(mtbf) + " " + uCpt + " observee. Considere planifier une visite preventive avant."
                     : "Surveiller de pres ou planifier un controle preventif maintenant."
                 )
               )
@@ -5899,7 +5934,7 @@
           );
         }()),
         // Graphique Horametre
-        dataHor.length >= 2 && h(Card, { style: { marginBottom: 20 } },
+        !vlFiche && dataHor.length >= 2 && h(Card, { style: { marginBottom: 20 } },
           h("h3", { style: { margin: "0 0 12px", fontSize: 16, fontWeight: 700, color: "#fafafa" } }, h(IconText, { icon: "trending-up", size: 16, color: "#a78bfa" }, "Evolution Horametre")),
           h(LineChart, { data: dataHor, color: "#a78bfa", unit: " h" })),
         // Graphique Kilometre
@@ -5953,6 +5988,19 @@
             while (_cur <= d2) { var _dw = _cur.getDay(); if (_dw >= 1 && _dw <= 4) _jo++; _cur = new Date(_cur.getTime() + 86400000); }
             if (deltaH > 0 && _jo > 0) cadenceTravail = deltaH / _jo;
           }
+          // Cadence KM (releves admin + terrain, 30 derniers jours) : ETA des
+          // plans en km, et seule cadence affichee pour un vehicule
+          var cadenceKm = null;
+          if (dataKM.length >= 2) {
+            var lastK = dataKM[dataKM.length - 1];
+            var lim30K = localISODate(new Date(Date.now() - 30 * 86400000));
+            var firstK = dataKM[0];
+            for (var kx = 0; kx < dataKM.length; kx++) { if (String(dataKM[kx].date) >= lim30K) { firstK = dataKM[kx]; break; } }
+            if (firstK === lastK) firstK = dataKM[dataKM.length - 2];
+            var dKm = lastK.value - firstK.value;
+            var jK = Math.max(1, Math.round((new Date(String(lastK.date).substring(0, 10) + "T00:00:00") - new Date(String(firstK.date).substring(0, 10) + "T00:00:00")) / 86400000));
+            if (dKm > 0) cadenceKm = dKm / jK;
+          }
           // Plans concernant cet equipement (par codes_equipements)
           var eqCode = String(eq.Title || "").toUpperCase().trim();
           var plansForEq = (plans || []).filter(function(p) {
@@ -5974,7 +6022,11 @@
             h("h3", { style: { margin: "0 0 4px", fontSize: 16, fontWeight: 700, color: "#fafafa" } },
               h(IconText, { icon: "clock", size: 16, color: "#a78bfa" }, "Temps avant prochaine maintenance")
             ),
-            cadence != null
+            vlFiche
+              ? (cadenceKm != null
+                ? h("div", { style: { fontSize: 11, color: "#71717a", marginBottom: 14 } }, "Cadence d'usage : " + Math.round(cadenceKm) + " km/jour (moyenne 30j)")
+                : h("div", { style: { fontSize: 11, color: "#fda4af", marginBottom: 14, fontStyle: "italic" } }, "Cadence inconnue - estimation basee sur 50 km/jour"))
+            : cadence != null
               ? h("div", { style: { fontSize: 11, color: "#71717a", marginBottom: 14 } }, "Cadence d'usage : " + (cadenceTravail != null ? (cadenceTravail.toFixed(1) + " h/jour travaille (Lun-Jeu) · " + cadence.toFixed(1) + " h/j calendaire") : (cadence.toFixed(1) + " h/jour (moyenne 30j)")))
               : h("div", { style: { fontSize: 11, color: "#fda4af", marginBottom: 14, fontStyle: "italic" } }, "Cadence inconnue - estimation basee sur 8 h/jour ouvre"),
             h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 240px), 1fr))", gap: 12 } },
@@ -5994,6 +6046,7 @@
                   var isHoram = /horametre/i.test(p.Frequence || "");
                   var isKm = /km/i.test(p.Frequence || "");
                   var isDate = !isHoram && !isKm;
+                  if (isHoram && vlFiche) return; // vehicule : pas d'heures
                   var seuilAlerte = parseInt(p.SeuilAlerte) || 0;
                   var restant = null; var unite = ""; var pct = 0; var prochain = ""; var prochVal = null;
                   if (isHoram && freqNum > 0) {
@@ -6039,7 +6092,7 @@
                     var hPerDay = cadence != null && cadence > 0 ? cadence : 8;
                     eta = restant / hPerDay;
                   } else if (c.isKm) {
-                    eta = restant / 50;
+                    eta = restant / (cadenceKm != null && cadenceKm > 0 ? cadenceKm : 50);
                   } else if (c.isDate) {
                     eta = restant;
                   }
@@ -6066,14 +6119,14 @@
         }()),
         h(Card, { style: { marginBottom: 20 } },
           h("h3", { style: { margin: "0 0 16px", fontSize: 16, fontWeight: 700, color: "#fafafa", display: "flex", alignItems: "center", justifyContent: "space-between" } },
-            h(IconText, { icon: "timer", size: 16, color: "#a78bfa" }, "Historique Horametre / KM"),
+            h(IconText, { icon: "timer", size: 16, color: "#a78bfa" }, vlFiche ? "Historique KM" : "Historique Horametre / KM"),
             histReleves.length > 3 ? h("span", { style: { fontSize: 11, color: "#71717a", fontWeight: 500 } }, histReleves.length + " releves - scroll pour voir plus") : null
           ),
           histReleves.length === 0 ? h("p", { style: { textAlign: "center", color: "#71717a", padding: 20 } }, "Aucun releve") :
             h("div", { style: { overflowX: "auto", overflowY: "auto", maxHeight: histReleves.length > 3 ? 200 : "none", border: histReleves.length > 3 ? "1px solid rgba(255,255,255,0.06)" : "none", borderRadius: 8 } },
               h("table", { style: { width: "100%", borderCollapse: "collapse", fontSize: 13 } },
                 h("thead", { style: { position: "sticky", top: 0, zIndex: 1, background: "rgba(36,40,60,0.95)", backdropFilter: "blur(8px)" } }, h("tr", { style: { textAlign: "left" } },
-                  ["Date", "Horametre", "KM", "Variation", "Technicien", ""].map((x, i) => h("th", { key: i, style: { padding: "10px 12px", fontWeight: 600, color: "#a1a1aa", borderBottom: "1px solid rgba(255,255,255,0.08)" } }, x)))),
+                  (vlFiche ? ["Date", "KM", "Variation", "Technicien", ""] : ["Date", "Horametre", "KM", "Variation", "Technicien", ""]).map((x, i) => h("th", { key: i, style: { padding: "10px 12px", fontWeight: 600, color: "#a1a1aa", borderBottom: "1px solid rgba(255,255,255,0.08)" } }, x)))),
                 h("tbody", null, histReleves.map((r, idx) => {
                   // Variation : chaque compteur se compare au PRECEDENT RELEVE QUI LE
                   // RENSEIGNE (les releves terrain n'ont pas d'horametre, les releves
@@ -6086,11 +6139,11 @@
                     if (prevH !== null && prevKM !== null) break;
                   }
                   var varParts = [];
-                  if (!r._terrain && parseFloat(r.Horametre) > 0 && prevH !== null) varParts.push("+" + fmtNum((parseFloat(r.Horametre) || 0) - prevH) + " h");
+                  if (!vlFiche && !r._terrain && parseFloat(r.Horametre) > 0 && prevH !== null) varParts.push("+" + fmtNum((parseFloat(r.Horametre) || 0) - prevH) + " h");
                   if (parseFloat(r.KM) > 0 && prevKM !== null) varParts.push("+" + fmtNum((parseFloat(r.KM) || 0) - prevKM) + " km");
                   return h("tr", { key: r.Id, style: { borderBottom: "1px solid rgba(255,255,255,0.04)" } },
                     h("td", { style: { padding: "10px 12px", color: "#d4d4d8" } }, r.Date),
-                    h("td", { style: { padding: "10px 12px", fontWeight: 600, color: "#fafafa" } }, r._terrain ? "\u2014" : fmtNum(r.Horametre || 0) + " h"),
+                    vlFiche ? null : h("td", { style: { padding: "10px 12px", fontWeight: 600, color: "#fafafa" } }, r._terrain ? "\u2014" : fmtNum(r.Horametre || 0) + " h"),
                     h("td", { style: { padding: "10px 12px", color: "#d4d4d8" } }, parseFloat(r.KM) > 0 ? fmtNum(r.KM) + " km" : "\u2014"),
                     h("td", { style: { padding: "10px 12px", color: "#86efac", fontWeight: 600 } }, varParts.length ? varParts.join(" / ") : "\u2014"),
                     h("td", { style: { padding: "10px 12px", color: "#d4d4d8" } }, r.Technicien || "\u2014",
@@ -6132,7 +6185,7 @@
           h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 260px), 1fr))", gap: 12 } },
             h(FormField, { label: "Date" }, h("input", { type: "date", style: inputStyle, value: newReleve.Date, onChange: (e) => setNewReleve((p) => ({ ...p, Date: e.target.value })) })),
             h(FormField, { label: "Technicien" }, h("input", { style: inputStyle, value: newReleve.Technicien, onChange: (e) => setNewReleve((p) => ({ ...p, Technicien: e.target.value })), placeholder: "Nom" })),
-            h(FormField, { label: "Horametre (h)" }, h("input", { type: "number", style: inputStyle, value: newReleve.Horametre, onChange: (e) => setNewReleve((p) => ({ ...p, Horametre: e.target.value })), placeholder: "Ex: 8300" })),
+            vlFiche ? null : h(FormField, { label: "Horametre (h)" }, h("input", { type: "number", style: inputStyle, value: newReleve.Horametre, onChange: (e) => setNewReleve((p) => ({ ...p, Horametre: e.target.value })), placeholder: "Ex: 8300" })),
             h(FormField, { label: "Kilometrage (km)" }, h("input", { type: "number", style: inputStyle, value: newReleve.KM, onChange: (e) => setNewReleve((p) => ({ ...p, KM: e.target.value })), placeholder: "Ex: 20500" }))),
           h("div", { style: { display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 20 } },
             h(Button, { variant: "secondary", onClick: () => setShowReleveModal(false), disabled: saving }, "Annuler"),
@@ -6150,7 +6203,7 @@
                 h(Button, { variant: "secondary", onClick: async () => { await linkPieceEquipement(p.Id, eq.Id); }, style: { padding: "6px 12px", fontSize: 12 } }, "+ Lier"))))),
         releveToDelete && h(ConfirmDialog, {
           title: "Supprimer le releve ?",
-          message: "Confirmer la suppression du releve du " + (releveToDelete.Date || "") + " (" + (releveToDelete._terrain ? fmtNum(releveToDelete.KM || 0) + " km - releve terrain de " + (releveToDelete.Technicien || "?") : fmtNum(releveToDelete.Horametre || 0) + " h / " + fmtNum(releveToDelete.KM || 0) + " km") + ") ? Cette action ne peut pas etre annulee.",
+          message: "Confirmer la suppression du releve du " + (releveToDelete.Date || "") + " (" + (releveToDelete._terrain ? fmtNum(releveToDelete.KM || 0) + " km - releve terrain de " + (releveToDelete.Technicien || "?") : (vlFiche ? "" : fmtNum(releveToDelete.Horametre || 0) + " h / ") + fmtNum(releveToDelete.KM || 0) + " km") + ") ? Cette action ne peut pas etre annulee.",
           onConfirm: async () => {
             if (releveToDelete._terrain) {
               // Releve employe (table releves_km) : le trigger DB resynchronise
@@ -6411,7 +6464,9 @@
         if (item.Technicien) infos.push(infoInter("te", "user", item.Technicien));
         if (prog.total > 0) infos.push(infoInter("ga", "list-checks", "Gamme " + prog.done + "/" + prog.total));
         if (duree > 0) infos.push(infoInter("du", "clock", String(duree).replace(".", ",") + " h"));
-        if (parseFloat(item.Horametre) > 0) infos.push(infoInter("ho", "timer", fmtNum(item.Horametre) + " h compteur"));
+        var eqCarteI = (equipements || []).find(function(e) { return item.EquipementId ? e.Id === item.EquipementId : e.Title === item.Equipement; });
+        if (eqSansHeures(eqCarteI)) { var kmCarteI = parseFloat(item.KM) || parseFloat(item.Horametre) || 0; if (kmCarteI > 0) infos.push(infoInter("ho", "milestone", fmtNum(kmCarteI) + " km compteur")); }
+        else if (parseFloat(item.Horametre) > 0) infos.push(infoInter("ho", "timer", fmtNum(item.Horametre) + " h compteur"));
         if (facturable > 0) infos.push(infoInter("fa", "receipt", fmtNum(Math.round(facturable)) + " XPF"));
         if (coutPieces > 0) infos.push(infoInter("pc", "package", fmtNum(coutPieces) + " XPF de pieces"));
         var suivi = [];
@@ -14511,6 +14566,7 @@
           else if (matchK) { freqVal = parseInt(matchK[1]); freqType = "km"; }
           else return;
           if (freqVal === 0) return;
+          if (freqType === "h" && eqSansHeures(eq)) return; // vehicule : pas d'heures
           var currentVal = freqType === "h" ? horam : km;
           var baseVal = freqType === "h" ? baseEntretienPlan(baseH, eq.DernierEntretienGamme, freqVal) : baseKM;
           var planInts = interventionsData.filter(function(i) {
@@ -15808,7 +15864,7 @@
               h("div", { style: { width: 180, flexShrink: 0, padding: "0 12px", fontSize: 13, fontWeight: 600, color: "#fafafa", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", borderRight: "1px solid rgba(255,255,255,0.06)" } },
                 h("div", { style: { overflow: "hidden", textOverflow: "ellipsis" } }, eq.Nom || eq.Title),
                 h("div", { style: { fontSize: 11, fontWeight: 400, color: "#71717a", marginTop: 2 } },
-                  eq.Title + " - " + Math.round(parseFloat(eq.Horametre || 0)) + "h"
+                  eq.Title + (eqSansHeures(eq) ? "" : " - " + Math.round(parseFloat(eq.Horametre || 0)) + "h")
                   + (parseFloat(eq.KM || 0) > 0 ? " - " + Math.round(parseFloat(eq.KM || 0)) + "km" : "")
                 )
               ),
@@ -33421,7 +33477,7 @@
     // - UPDATE statut de la demande_intervention -> planifiee (gere par le parent)
     function PlanifierInterventionModal({ demande, initialForm, equipements, onClose, onCreated }) {
       var ctx = useAppData();
-      var [form, setForm] = useState(initialForm);
+      var [form, setForm] = useState(function() { return compteurVehiculeEnKm(equipements, initialForm); });
       var [saving, setSaving] = useState(false);
       function upd(k, v) { setForm(Object.assign({}, form, { [k]: v })); }
 
@@ -33517,7 +33573,9 @@
             h("label", { style: labelS }, "Equipement"),
             h("select", { style: inputS, value: form.EquipementId || "", onChange: function(e) {
               var eq = equipements.find(function(x) { return x.Id === e.target.value; });
-              setForm(Object.assign({}, form, { EquipementId: e.target.value || null, Equipement: eq ? eq.Title : "" }));
+              var nxF = Object.assign({}, form, { EquipementId: e.target.value || null, Equipement: eq ? eq.Title : "" });
+              if (eqSansHeures(eq)) nxF.Horametre = "";
+              setForm(nxF);
             } },
               h("option", { value: "" }, "-- aucun --"),
               equipements.slice().sort(function(a, b) { return String(a.Title || "").localeCompare(String(b.Title || "")); }).map(function(eq) {
@@ -33556,8 +33614,8 @@
               h("option", { value: "Termine" }, "Terminee")
             )
           ),
-          // Horametre
-          h("div", null,
+          // Horametre (jamais pour un vehicule : compteur en km)
+          eqSansHeures((equipements || []).find(function(x) { return String(x.Id) === String(form.EquipementId); })) ? null : h("div", null,
             h("label", { style: labelS }, "Horametre (h)"),
             h("input", { type: "number", style: inputS, value: form.Horametre || "", onChange: function(e) { upd("Horametre", e.target.value); }, placeholder: "Ex: 8300" })
           ),
@@ -35566,6 +35624,7 @@
           var photos = Array.isArray(c.photos) ? c.photos : [];
           var name = personnelLabel(c.demandeur_id);
           var mat = c.immatriculation || equipementLabel(c.equipement_id) || "Machine ?";
+          var vlDem = eqSansHeures((ctx.equipements || []).find(function(e) { return e.Id === c.equipement_id; }));
           return h(React.Fragment, { key: "i-" + c.id },
             rowHeader({
               name: name + " - " + mat,
@@ -35584,7 +35643,7 @@
                 { label: "Demandeur", value: name },
                 { label: "Date demande", value: fmtDate(c.date_demande) },
                 { label: "Machine", value: c.immatriculation },
-                { label: "Horametre", value: c.horametre != null ? c.horametre + " h" : null },
+                { label: vlDem ? "Compteur (km)" : "Horametre", value: c.horametre != null ? (vlDem ? fmtNum(c.horametre) + " km" : c.horametre + " h") : null },
                 { label: "Type de panne", value: c.type_panne },
                 { label: "Urgence", value: URG_LABEL[c.urgence] || c.urgence },
                 { label: "Chantier", value: chantierLabel(c.chantier_id) },
@@ -35636,8 +35695,9 @@
                       Temps_Arret: "",
                       Cout: "",
                       Plan: "",
-                      Horametre: c.horametre != null ? String(c.horametre) : "",
-                      KM: "",
+                      // Vehicule : le « compteur » de la demande est un kilometrage
+                      Horametre: c.horametre != null && !eqSansHeures(eq) ? String(c.horametre) : "",
+                      KM: c.horametre != null && eqSansHeures(eq) ? String(c.horametre) : "",
                       Type: "Curative",
                       Gamme: []
                     }
@@ -46370,7 +46430,7 @@
               group: "Equipements",
               iconKey: "equip",
               title: e.Title || "(sans code)",
-              sub: (e.Type || "") + (e.Marque ? " - " + e.Marque : "") + (e.Horametre ? " - " + e.Horametre + "h" : "") + (e.Statut ? " - " + e.Statut : ""),
+              sub: (e.Type || "") + (e.Marque ? " - " + e.Marque : "") + (eqSansHeures(e) ? (parseFloat(e.KM) > 0 ? " - " + fmtNum(e.KM) + " km" : "") : (e.Horametre ? " - " + e.Horametre + "h" : "")) + (e.Statut ? " - " + e.Statut : ""),
               label: label,
               shortcut: "Equipement",
               action: function() { onNavigate("fiche-equipement", e); }
@@ -48556,6 +48616,7 @@
               else if (matchK) { freqNum = parseInt(matchK[1]); if (freqNum > 0) typeCycle = "km"; }
               else return;
               if (freqNum === 0) return;
+              if (typeCycle === "h" && eqSansHeures(eq)) return; // vehicule : pas d'heures
 
               var currentVal = typeCycle === "h" ? horam : km;
               var baseVal = typeCycle === "h" ? baseEntretienPlan(baseH, eq.DernierEntretienGamme, freqNum) : baseKM;
@@ -48820,8 +48881,11 @@
         }
       };
 
+      // Vehicules : le compteur s'enregistre TOUJOURS en km (jamais d'horametre)
+      const vlCompteurKm = (item) => compteurVehiculeEnKm(equipements, item);
       // CRUD : Interventions
       const addIntervention = async (item, meta) => {
+        item = vlCompteurKm(item);
         const payload = interventionToDb(item, eqIdByCode);
         let { data, error } = await supabase.from("interventions").insert(payload).select().single();
         if (error && payload.demande_id != null && String(error.message || "").indexOf("interventions_demande") >= 0) {
@@ -48846,6 +48910,7 @@
         maybeUpdateDernierEntretien(item);
       };
       const updateIntervention = async (item) => {
+        item = vlCompteurKm(item);
         const payload = interventionToDb(item, eqIdByCode);
         let { data, error } = await supabase.from("interventions").update(payload).eq("id", item.Id).select().single();
         if (error && payload.demande_id != null && String(error.message || "").indexOf("interventions_demande") >= 0) {
@@ -48891,6 +48956,7 @@
 
       // CRUD : Releves
       const addReleve = async (item) => {
+        item = vlCompteurKm(item);
         const payload = releveToDb(item, eqIdByCode);
         if (!payload.equipement_id) return;
         const { data, error } = await supabase.from("releves_horametre").insert(payload).select().single();
