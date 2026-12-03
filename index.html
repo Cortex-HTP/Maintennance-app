@@ -2432,10 +2432,12 @@
           else compte.travail += 1;
         });
         // CONGES PAYES = PLANNING EMPLOYES UNIQUEMENT (decision du gerant, 2026-12-02), decomptes
-        // en JOURS OUVRABLES (lundi -> samedi) comme le prestataire : une semaine dont TOUS les
-        // jours de travail (lundi -> jeudi, semaine de 4 jours) sont en conge, sans travail le
-        // vendredi ni le samedi, compte 6 jours (NEPAMOINDOU 09->15/11 : 6 j ; AUBERT 2 semaines :
-        // 12 j). Sinon chaque jour peint compte 1. Les feries ne sont jamais des jours de conge.
+        // selon la LOI en JOURS OUVRABLES (lundi -> samedi) : du premier jour d'absence a la VEILLE
+        // de la reprise. Avec la semaine de 4 jours, les vendredi et samedi NON TRAVAILLES qui
+        // suivent un jour de conge comptent (jeudi pris, reprise lundi = 3 jours ; semaine lundi ->
+        // jeudi = 6 jours ; NEPAMOINDOU 09->15/11 : 6 j ; AUBERT 16->29/11 : 12 j). Mercredi pris,
+        // reprise jeudi = 1 jour. Dimanche et feries ne sont jamais des jours de conge (regle
+        // stricte choisie par le gerant le 2026-12-03).
         // Conge SANS SOLDE : la synchro des demandes le peint "conge" comme un conge paye -> le
         // type de la demande approuvee le separe (retenue, jamais de conge paye).
         var cgTypes = cgIdx[emp.id] || {};
@@ -2451,26 +2453,29 @@
           } else if (tA !== "ferie") autreTous[dA] = true; // travail, maladie, chomage... : la semaine n'est pas un conge complet
         });
         var cpOuvrables = {};
+        function compterCp(dJ) {
+          if (dJ < debutISO || dJ > finISO || feriesTous[dJ] || !dansFenetreEmploi(emp, dJ)) return;
+          if (new Date(dJ + "T00:00:00").getDay() === 0) return; // le dimanche n'est jamais un jour ouvrable
+          cpOuvrables[dJ] = true;
+        }
         Object.keys(congeTous).forEach(function(dC) {
+          // Un conge peint a plus d'une semaine du mois ne peut rien y ajouter
           var dCo = new Date(dC + "T00:00:00");
-          var lun = new Date(dCo.getTime()); lun.setDate(lun.getDate() - ((lun.getDay() + 6) % 7));
-          var jSem = [];
-          for (var iS = 0; iS < 6; iS++) { var dS = new Date(lun.getTime()); dS.setDate(dS.getDate() + iS); jSem.push(localISODate(dS)); }
-          // Semaine qui ne touche pas le mois : ignoree. Sinon, une semaine a cheval sur deux mois
-          // est examinee depuis CHACUN des deux mois (chaque mois ne compte que ses propres jours).
-          if (jSem[5] < debutISO || jSem[0] > finISO) return;
-          // Semaine complete : lundi -> jeudi tous en conge (un ferie ne casse pas la semaine),
-          // aucune autre activite du lundi au samedi
-          var semaineEntiere = true;
-          for (var iW = 0; iW < 6; iW++) {
-            if (autreTous[jSem[iW]]) { semaineEntiere = false; break; }
-            if (iW < 4 && !congeTous[jSem[iW]] && !feriesTous[jSem[iW]]) { semaineEntiere = false; break; }
+          var dLim = new Date(debutISO + "T00:00:00"); dLim.setDate(dLim.getDate() - 7);
+          if (dCo.getTime() < dLim.getTime() || dC > finISO) return;
+          compterCp(dC);
+          // Jusqu'a la veille de la reprise : les jours qui suivent sans travail prevu (vendredi,
+          // samedi, dimanche de la semaine de 4 jours) appartiennent a l'absence. Arret au premier
+          // jour de travail normal (lundi -> jeudi : reprise, ou conge suivant compte pour lui-meme)
+          // ou a tout jour d'activite au planning (vendredi travaille, maladie...).
+          var dW = new Date(dCo.getTime());
+          for (var iW = 0; iW < 3; iW++) {
+            dW.setDate(dW.getDate() + 1);
+            var dowW = dW.getDay(), dsW = localISODate(dW);
+            if (dowW >= 1 && dowW <= 4) break;
+            if (autreTous[dsW]) break;
+            compterCp(dsW);
           }
-          (semaineEntiere ? jSem : [dC]).forEach(function(dJ) {
-            if (dJ < debutISO || dJ > finISO || feriesTous[dJ] || !dansFenetreEmploi(emp, dJ)) return;
-            if (new Date(dJ + "T00:00:00").getDay() === 0) return; // le dimanche n'est jamais un jour ouvrable
-            cpOuvrables[dJ] = true;
-          });
         });
         compte.conge = Object.keys(cpOuvrables).length;
         // Maladie : les demandes approuvees non reportees au planning comptent toujours (la
