@@ -2633,25 +2633,37 @@
             if (rn.debut < debutPlusAncien && ecartAv > 3) premierArret = false;
           });
         }
-        // JOURS PAYES AUTO (entree/sortie en cours de mois) : jours ouvres lundi-vendredi de la
-        // fenetre de paie couverts par la fenetre d'emploi. null = mois plein (26e habituel).
+        // JOURS PAYES AUTO (entree/sortie en cours de mois), regle LEGALE des jours OUVRABLES comme
+        // le prestataire : si le contrat ne couvre pas TOUT le mois civil, jours payes = jours
+        // ouvrables (lundi -> samedi, feries exclus car payes a part) couverts par le contrat
+        // (GARCIA entre le lundi 02/11 : 25 j ; contrat du 18 au 20/11 : 3 j). Mois entier
+        // couvert : null = mois plein (26e habituel).
         var joursPayesAuto = null;
         if (aBornes) {
-          var ouvresEmploi = 0, ouvresTotal = 0;
+          var ouvrablesEmploi = 0, moisEntier = true;
           var curJP = new Date(debutISO + "T00:00:00");
           var gardeJP = 0;
           while (gardeJP < 45) {
             var dsJP = localISODate(curJP);
             if (dsJP > finISO) break;
-            var dowJP = curJP.getDay();
-            if (dowJP !== 0 && dowJP !== 6 && !feriesSetP[dsJP]) { // feries exclus : payes a part
-              ouvresTotal += 1;
-              if (dansFenetreEmploi(emp, dsJP)) ouvresEmploi += 1;
+            var couvert = dansFenetreEmploi(emp, dsJP);
+            if (!couvert) {
+              // Pont entre deux contrats (fin vendredi, reprise lundi : renouvellement) = couvert
+              var avantC = false, apresC = false;
+              for (var jP = 1; jP <= 3; jP++) {
+                var dAv = new Date(curJP.getTime()); dAv.setDate(dAv.getDate() - jP);
+                var dAp = new Date(curJP.getTime()); dAp.setDate(dAp.getDate() + jP);
+                if (dansFenetreEmploi(emp, localISODate(dAv))) avantC = true;
+                if (dansFenetreEmploi(emp, localISODate(dAp))) apresC = true;
+              }
+              couvert = avantC && apresC;
             }
+            if (!couvert) moisEntier = false;
+            if (couvert && curJP.getDay() !== 0 && !feriesSetP[dsJP]) ouvrablesEmploi += 1;
             curJP.setDate(curJP.getDate() + 1);
             gardeJP++;
           }
-          if (ouvresEmploi < ouvresTotal) joursPayesAuto = ouvresEmploi;
+          if (!moisEntier) joursPayesAuto = Math.min(26, ouvrablesEmploi);
         }
         // CONTRAT DU MOIS (et non le contrat COURANT de la fiche) : un CDD renouvele le 01/12
         // garde ici les dates du contrat qui couvre le mois paye. depart = dernier jour d'un
