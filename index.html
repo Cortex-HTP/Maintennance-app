@@ -2166,10 +2166,17 @@
     // base (connexion Supabase) : plus aucun fichier a transferer. Le bouton "Export Cortex-Paies"
     // de l'ecran Primes telecharge le MEME paquet (secours hors ligne).
     var PAIES_EXPORT_PREFIX = "paies_export_";
-    // Fenetre de paie 26 -> 25 (strictement identique a getPeriodBounds de l'ecran Primes)
+    // Fenetre 26 -> 25 (strictement identique a getPeriodBounds de l'ecran Primes) : sert
+    // UNIQUEMENT aux primes de metrage (decision du gerant, 2026-12-02).
     function paiesBounds(year, monthIdx) {
       var startDate = (monthIdx === 0) ? new Date(year - 1, 11, 26) : new Date(year, monthIdx - 1, 26);
       return { start: startDate, end: new Date(year, monthIdx, 25) };
+    }
+    // Mois CIVIL (1er -> dernier jour) : fenetre de TOUT le reste de la paie (pointage,
+    // absences, conges, jours payes, heures sup) - c'est la regle du prestataire (comparaison
+    // de novembre 2026 : 74/80 variables identiques au releve sur le mois civil).
+    function paiesMoisCivil(year, monthIdx) {
+      return { start: new Date(year, monthIdx, 1), end: new Date(year, monthIdx + 1, 0) };
     }
     function paiesHhmmToMin(s) {
       if (s == null || s === "") return 0;
@@ -2320,7 +2327,8 @@
     // { personnel (sans mecaniciens), affectations, demandesConge, chantiers, paliers,
     //   saisies, relevesJourn (unifies), rapportsForage, relevesHeures }
     function construirePaquetPaies(annee, moisIdx, deps) {
-      var bounds = paiesBounds(annee, moisIdx);
+      var bounds = paiesMoisCivil(annee, moisIdx);       // pointage, absences, conges, jours payes, HS
+      var boundsPrimes = paiesBounds(annee, moisIdx);    // primes de metrage seulement (26 -> 25)
       var debutISO = localISODate(bounds.start);
       var finISO = localISODate(bounds.end);
       var perMois = annee + "-" + (moisIdx + 1 < 10 ? "0" : "") + (moisIdx + 1);
@@ -2340,14 +2348,28 @@
         personnel: personnel, releves: deps.relevesJourn || [], rapportsForage: deps.rapportsForage || [] };
       var primesParId = {};
       getAvailableSites(deps.paliers || []).forEach(function(site) {
-        calcPrimesForSiteHelper(site, bounds.start, bounds.end, depsPrimes).forEach(function(row) {
+        calcPrimesForSiteHelper(site, boundsPrimes.start, boundsPrimes.end, depsPrimes).forEach(function(row) {
           var pid = row.employe && row.employe.id;
           if (pid == null) return;
           primesParId[pid] = (primesParId[pid] || 0) + (row.totalPrime || 0);
         });
       });
+      // Primes du 26 a la fin du mois civil : servent UNIQUEMENT aux salaries qui partent dans
+      // cette queue de mois (voir departMois plus bas) - les autres les touchent le mois suivant
+      var finPrimesISO = localISODate(boundsPrimes.end);
+      var primesFinMoisParId = {};
+      var debutQueue = new Date(boundsPrimes.end.getTime()); debutQueue.setDate(debutQueue.getDate() + 1);
+      if (debutQueue.getTime() <= bounds.end.getTime()) {
+        getAvailableSites(deps.paliers || []).forEach(function(site) {
+          calcPrimesForSiteHelper(site, debutQueue, bounds.end, depsPrimes).forEach(function(row) {
+            var pid = row.employe && row.employe.id;
+            if (pid == null) return;
+            primesFinMoisParId[pid] = (primesFinMoisParId[pid] || 0) + (row.totalPrime || 0);
+          });
+        });
+      }
       // Fins d'emploi dans la fenetre (pour rattacher la derniere semaine d'heures sup d'un
-      // salarie qui part, meme si son dimanche tombe apres le 25)
+      // salarie qui part, meme si son dimanche tombe apres la fin du mois)
       var finsEmploiParPid = {};
       personnel.forEach(function(emp) {
         var fins = fenetresEmploi(emp);
@@ -2370,10 +2392,11 @@
       var cgIdx = buildCongesParEmploye(deps.demandesConge || [], personnel);
       // Dates feriees de la fenetre (affectations typeJour=ferie, communes a l'entreprise) :
       // exclues des jours payes auto, car les feries sont payes a part (ligne dediee du bulletin)
-      var feriesSetP = {};
+      var feriesSetP = {}, feriesTous = {}; // feriesTous : tout le planning (semaines de conge a cheval sur 2 mois)
       affectations.forEach(function(a) {
         if ((a.typeJour || "") !== "ferie" || !a.dateAffectation) return;
         var df = String(a.dateAffectation).substring(0, 10);
+        feriesTous[df] = true;
         if (df >= debutISO && df <= finISO) feriesSetP[df] = true;
       });
       var employes = [];
@@ -2399,7 +2422,53 @@
           else if (tj === "arret") compte.arret += 1;
           else compte.travail += 1;
         });
+        // CONGES PAYES = PLANNING EMPLOYES UNIQUEMENT (decision du gerant, 2026-12-02), decomptes
+        // en JOURS OUVRABLES (lundi -> samedi) comme le prestataire : une semaine dont TOUS les
+        // jours de travail (lundi -> jeudi, semaine de 4 jours) sont en conge, sans travail le
+        // vendredi ni le samedi, compte 6 jours (NEPAMOINDOU 09->15/11 : 6 j ; AUBERT 2 semaines :
+        // 12 j). Sinon chaque jour peint compte 1. Les feries ne sont jamais des jours de conge.
+        // Conge SANS SOLDE : la synchro des demandes le peint "conge" comme un conge paye -> le
+        // type de la demande approuvee le separe (retenue, jamais de conge paye).
+        var cgTypes = cgIdx[emp.id] || {};
+        function estSansSolde(dX) { var iX = cgTypes[dX]; return !!(iX && iX.statut === "approuvee" && /sans/i.test(String(iX.type || ""))); }
+        var congeTous = {}, autreTous = {}, sansSoldeMois = {};
+        affectations.forEach(function(a) {
+          if (a.personnelId !== emp.id || !a.dateAffectation) return;
+          var dA = String(a.dateAffectation).substring(0, 10);
+          var tA = a.typeJour || "travail";
+          if (tA === "conge") {
+            if (estSansSolde(dA)) { if (dA >= debutISO && dA <= finISO && dansFenetreEmploi(emp, dA) && new Date(dA + "T00:00:00").getDay() !== 0) sansSoldeMois[dA] = true; }
+            else congeTous[dA] = true;
+          } else if (tA !== "ferie") autreTous[dA] = true; // travail, maladie, chomage... : la semaine n'est pas un conge complet
+        });
+        var cpOuvrables = {};
+        Object.keys(congeTous).forEach(function(dC) {
+          var dCo = new Date(dC + "T00:00:00");
+          var lun = new Date(dCo.getTime()); lun.setDate(lun.getDate() - ((lun.getDay() + 6) % 7));
+          var jSem = [];
+          for (var iS = 0; iS < 6; iS++) { var dS = new Date(lun.getTime()); dS.setDate(dS.getDate() + iS); jSem.push(localISODate(dS)); }
+          // Semaine qui ne touche pas le mois : ignoree. Sinon, une semaine a cheval sur deux mois
+          // est examinee depuis CHACUN des deux mois (chaque mois ne compte que ses propres jours).
+          if (jSem[5] < debutISO || jSem[0] > finISO) return;
+          // Semaine complete : lundi -> jeudi tous en conge (un ferie ne casse pas la semaine),
+          // aucune autre activite du lundi au samedi
+          var semaineEntiere = true;
+          for (var iW = 0; iW < 6; iW++) {
+            if (autreTous[jSem[iW]]) { semaineEntiere = false; break; }
+            if (iW < 4 && !congeTous[jSem[iW]] && !feriesTous[jSem[iW]]) { semaineEntiere = false; break; }
+          }
+          (semaineEntiere ? jSem : [dC]).forEach(function(dJ) {
+            if (dJ < debutISO || dJ > finISO || feriesTous[dJ] || !dansFenetreEmploi(emp, dJ)) return;
+            if (new Date(dJ + "T00:00:00").getDay() === 0) return; // le dimanche n'est jamais un jour ouvrable
+            cpOuvrables[dJ] = true;
+          });
+        });
+        compte.conge = Object.keys(cpOuvrables).length;
+        // Maladie : les demandes approuvees non reportees au planning comptent toujours (la
+        // conversion calendaire plus bas s'appuie aussi sur elles). Conges approuves en demande
+        // mais ABSENTS du planning : signales a la cloture, jamais payes en silence.
         var cgEmp = cgIdx[emp.id];
+        var congesHorsPlanning = 0;
         if (cgEmp) {
           var dCur = new Date(debutISO + "T00:00:00");
           var dFin = new Date(finISO + "T00:00:00");
@@ -2410,7 +2479,9 @@
               var info = cgEmp[ds];
               if (info && info.statut === "approuvee") {
                 if (congeBadgeType(info) === "maladie") compte.maladie += 1;
-                else compte.conge += 1;
+                // Hors planning = un jour de TRAVAIL (lundi -> jeudi, la synchro des demandes ne
+                // peint que ceux-la) ni peint ni deja compte par la regle des 6 jours
+                else if (dCur.getDay() >= 1 && dCur.getDay() <= 4 && !feriesSetP[ds] && !cpOuvrables[ds] && !/sans/i.test(String(info.type || ""))) congesHorsPlanning += 1;
               }
             }
             dCur.setDate(dCur.getDate() + 1);
@@ -2568,17 +2639,41 @@
           }
           if (ouvresEmploi < ouvresTotal) joursPayesAuto = ouvresEmploi;
         }
+        // CONTRAT DU MOIS (et non le contrat COURANT de la fiche) : un CDD renouvele le 01/12
+        // garde ici les dates du contrat qui couvre le mois paye. depart = dernier jour d'un
+        // contrat qui se termine dans le mois SANS contrat le lendemain (fin reelle : prime de
+        // precarite, solde de conges) - null si renouvele ou toujours en poste.
+        var contratsMois = fens.filter(function(f) { return (!f.debut || f.debut <= finISO) && (!f.fin || f.fin >= debutISO); });
+        var debutContratMois = null, finContratMois = null, departMois = null, sansFin = false;
+        contratsMois.forEach(function(f) {
+          if (f.debut && (debutContratMois === null || f.debut < debutContratMois)) debutContratMois = f.debut;
+          if (!f.fin) sansFin = true;
+          else if (finContratMois === null || f.fin > finContratMois) finContratMois = f.fin;
+          if (f.fin && f.fin >= debutISO && f.fin <= finISO) {
+            var dLend = new Date(f.fin + "T00:00:00"); dLend.setDate(dLend.getDate() + 1);
+            if (!dansFenetreEmploi(emp, localISODate(dLend)) && (departMois === null || f.fin > departMois)) departMois = f.fin;
+          }
+        });
+        if (sansFin) finContratMois = null;
         employes.push({
           nom: String(emp.nom || "").trim(), prenom: String(emp.prenom || "").trim(),
           code: emp.code || "",
           salaireFiche: parseFloat(String(emp.salaire == null ? "" : emp.salaire).replace(/\s/g, "")) || 0,
           typeContrat: emp.typeContrat || "CDI",
-          dateEmbauche: emp.dateEmbauche ? String(emp.dateEmbauche).substring(0, 10) : null,
-          dateFinContrat: emp.dateFinContrat ? String(emp.dateFinContrat).substring(0, 10) : null,
+          dateEmbauche: debutContratMois || (emp.dateEmbauche ? String(emp.dateEmbauche).substring(0, 10) : null),
+          dateFinContrat: contratsMois.length ? finContratMois : (emp.dateFinContrat ? String(emp.dateFinContrat).substring(0, 10) : null),
+          departDansMois: departMois,
+          // Identite pour la creation AUTOMATIQUE de la fiche de paie d'un nouvel embauche
+          poste: String(emp.role || "").trim(), numeroCafat: String(emp.numeroCafat || "").trim(),
+          dateNaissance: emp.dateNaissance ? String(emp.dateNaissance).substring(0, 10) : null,
+          adresse: String(emp.adresse || "").trim(),
+          joursCongeDemandesHorsPlanning: congesHorsPlanning,
           joursTravail: compte.travail, joursConge: compte.conge, joursMaladie: compte.maladie,
           joursFerie: compte.ferie, joursChomage: compte.chomage, joursArret: compte.arret,
-          joursAutresAbsences: 0,
-          primeMetrage: Math.round(primesParId[emp.id] || 0),
+          joursAutresAbsences: Object.keys(sansSoldeMois).length, // conges SANS SOLDE : retenus, jamais payes
+          // Depart entre le 26 et la fin du mois : ses primes du 26 au depart ne seraient payees
+          // nulle part (le salarie n'est plus dans le paquet du mois suivant) -> ajoutees ici
+          primeMetrage: Math.round((primesParId[emp.id] || 0) + ((departMois && departMois > finPrimesISO) ? (primesFinMoisParId[emp.id] || 0) : 0)),
           // Maladie en jours CALENDAIRES depuis les demandes approuvees ; null = aucune demande
           // (si joursMaladie planning > 0 sans demande, la conversion reste a faire a la main)
           joursMaladieCalendaires: aDemandeMaladie ? malCal : null,
@@ -2598,8 +2693,10 @@
           } : null
         });
       });
-      return { source: "wallis-label-admin", version: 2, periode: perMois,
-        fenetre: { debut: debutISO, fin: finISO }, genere: new Date().toISOString(), employes: employes };
+      return { source: "wallis-label-admin", version: 3, periode: perMois,
+        fenetre: { debut: debutISO, fin: finISO },
+        fenetrePrimes: { debut: localISODate(boundsPrimes.start), fin: localISODate(boundsPrimes.end) },
+        genere: new Date().toISOString(), employes: employes };
     }
     // Publie (upsert) le paquet dans parametres si son contenu a change. "genere" est exclu de la
     // comparaison (sinon chaque passage ecrirait une ligne identique au timestamp pres).
@@ -2687,17 +2784,15 @@
         var cancelled = false;
         var timer = setTimeout(function() {
           var now = new Date();
+          // Paie au MOIS CIVIL : le mois courant est le mois du calendrier (plus de bascule au 25)
           var moisCourant = { annee: now.getFullYear(), moisIdx: now.getMonth() };
-          // Apres le 25, la paie "courante" est celle du mois SUIVANT (fenetre 26 -> 25)
-          if (now.getDate() > 25) {
-            moisCourant = (now.getMonth() === 11) ? { annee: now.getFullYear() + 1, moisIdx: 0 } : { annee: now.getFullYear(), moisIdx: now.getMonth() + 1 };
-          }
           var moisPrecedent = (moisCourant.moisIdx === 0) ? { annee: moisCourant.annee - 1, moisIdx: 11 } : { annee: moisCourant.annee, moisIdx: moisCourant.moisIdx - 1 };
-          // -6 jours : la premiere semaine civile rattachee a la fenetre du mois precedent peut
-          // commencer jusqu'a 6 jours avant le 26 - sans ces jours, ses heures sup seraient
-          // tronquees au moment ou le mois bascule de "courant" a "precedent".
-          var dDeb6 = paiesBounds(moisPrecedent.annee, moisPrecedent.moisIdx).start;
-          dDeb6 = new Date(dDeb6.getTime()); dDeb6.setDate(dDeb6.getDate() - 6);
+          // Donnees lues a partir de la plus ancienne des deux fenetres du mois precedent (primes :
+          // le 26 du mois d'avant ; mois civil : le 1er), moins 6 jours : la premiere semaine
+          // civile rattachee au mois peut commencer jusqu'a 6 jours avant (heures sup).
+          var dDebPr = paiesBounds(moisPrecedent.annee, moisPrecedent.moisIdx).start;
+          var dDebCiv = paiesMoisCivil(moisPrecedent.annee, moisPrecedent.moisIdx).start;
+          var dDeb6 = new Date(Math.min(dDebPr.getTime(), dDebCiv.getTime())); dDeb6.setDate(dDeb6.getDate() - 6);
           var debutDonnees = localISODate(dDeb6);
           Promise.all([
             fetchAllRows(function() { return supabase.from("releves_heures")
