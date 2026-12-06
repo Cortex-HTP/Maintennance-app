@@ -139,6 +139,8 @@ module.exports = async function handler(req, res) {
     if (morceaux && cheminOk(cheminMoi) && await ranger(cheminMoi, morceaux[choix.idx])) decoupe = true;
 
     const champs = champsDepuisLecture(choix.lu, lecture.modele, qui.email, Object.assign({}, choix.partie, { decoupe: decoupe || !!choix.partie.decoupe }));
+    // Deblocage fait a la main dans l'APP Compta : une relecture ne le perd pas
+    if (f.ia_lecture && f.ia_lecture.debloquee && champs.ia_lecture) champs.ia_lecture.debloquee = f.ia_lecture.debloquee;
     if (decoupe) { champs.fichier_path = cheminMoi; champs.nom_fichier = nomBase + '_' + rang(choix.idx) + 'sur' + choix.partie.total + '.pdf'; }
     if (!(await patch(champs))) {
       await patch({ ia_statut: 'erreur' });
