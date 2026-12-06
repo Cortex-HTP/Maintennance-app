@@ -1,0 +1,175 @@
+// =====================================================================
+// Lecture d'une facture fournisseur par Claude (partage par
+// /api/lire-facture = depot manuel et /api/factures-mail = boites mail)
+// =====================================================================
+const MODELE = 'claude-opus-5-5';
+const TAILLE_MAX = 20 * 1024 * 1024;        // PDF : 20 Mo (limite API : 32 Mo par requete)
+const TAILLE_MAX_IMAGE = 3.7 * 1024 * 1024; // image : 5 Mo max une fois en base64
+const TAUX_TGC = [0, 3, 6, 11, 22];
+
+const SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['est_facture', 'est_avoir', 'emetteur_est_wallis', 'destinataire_nom', 'destinataire_ridet', 'destinataire_est_wallis',
+    'fournisseur_nom', 'fournisseur_connu', 'ridet', 'numero_facture',
+    'date_facture', 'date_echeance', 'devise', 'lignes', 'total_ht', 'tgc', 'total_tgc', 'total_ttc', 'remarque'],
+  properties: {
+    est_facture: { type: 'boolean', description: 'true si le document est une facture ou un avoir (pas un devis, bon de livraison, bon de commande, relance, releve, publicite, ticket non nominatif)' },
+    est_avoir: { type: 'boolean' },
+    emetteur_est_wallis: { type: 'boolean', description: 'true si la facture est EMISE par Wallis-Label (facture client), false si elle est recue d\'un fournisseur' },
+    destinataire_nom: { type: ['string', 'null'], description: 'Client facture (bloc « facture a » / « client » / « doit »), tel qu\'imprime' },
+    destinataire_ridet: { type: ['string', 'null'] },
+    destinataire_est_wallis: { type: 'string', enum: ['oui', 'non', 'illisible'], description: 'oui si le client facture est la societe Wallis-Label (WALLIS LABEL SARL, W. LABEL...), non si c\'est une autre societe ou un particulier (meme un salarie de Wallis-Label en son nom propre), illisible si aucun client n\'apparait' },
+    fournisseur_nom: { type: 'string', description: "Raison sociale de l'emetteur telle qu'imprimee" },
+    fournisseur_connu: { type: ['string', 'null'], description: 'Nom EXACT pris dans la liste des fournisseurs connus si c\'est le meme fournisseur, sinon null' },
+    ridet: { type: ['string', 'null'] },
+    numero_facture: { type: ['string', 'null'] },
+    date_facture: { type: ['string', 'null'], description: 'AAAA-MM-JJ' },
+    date_echeance: { type: ['string', 'null'], description: 'AAAA-MM-JJ' },
+    devise: { type: 'string', description: 'XPF sauf mention contraire' },
+    lignes: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['designation', 'quantite', 'prix_unitaire_ht', 'montant_ht'],
+        properties: {
+          designation: { type: 'string' },
+          quantite: { type: ['number', 'null'] },
+          prix_unitaire_ht: { type: ['number', 'null'] },
+          montant_ht: { type: ['number', 'null'] }
+        }
+      }
+    },
+    total_ht: { type: ['number', 'null'] },
+    tgc: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['taux', 'base_ht', 'montant'],
+        properties: {
+          taux: { type: 'number', description: 'en %, ex. 11' },
+          base_ht: { type: ['number', 'null'] },
+          montant: { type: ['number', 'null'] }
+        }
+      }
+    },
+    total_tgc: { type: ['number', 'null'] },
+    total_ttc: { type: ['number', 'null'], description: 'Net a payer TTC tel qu\'imprime' },
+    remarque: { type: ['string', 'null'], description: 'Doute de lecture ou point a verifier, sinon null' }
+  }
+};
+
+function consigne(fournisseurs) {
+  const liste = (fournisseurs || []).slice(0, 400).join(' | ');
+  return 'Tu lis un document recu par Wallis-Label SARL (forage, Nouvelle-Caledonie). ' +
+    'Montants en francs CFP (XPF), sans decimales. TGC = taxe generale sur la consommation (taux NC : 0, 3, 6, 11, 22 %). ' +
+    'Recopie les valeurs IMPRIMEES, ne recalcule pas et n\'invente rien : si une valeur est illisible ou absente, mets null. ' +
+    'Pour un avoir, garde les montants positifs et mets est_avoir a true. Dates au format AAAA-MM-JJ (les dates imprimees sont en jour/mois/annee). ' +
+    'Indique a qui la facture est adressee (destinataire) : seule une facture adressee a la societe Wallis-Label est destinee a sa comptabilite. ' +
+    'fournisseur_connu : si l\'emetteur correspond a un nom de la liste ci-dessous (meme entreprise, ecriture differente), recopie ce nom exactement ; sinon null.\n' +
+    'Fournisseurs connus : ' + (liste || '(aucun)');
+}
+
+function nombre(v) { return typeof v === 'number' && isFinite(v) ? Math.round(v) : null; }
+
+// Date calendaire REELLE (2026-02-30 refusee : Postgres rejetterait tout le PATCH)
+function dateOk(d) {
+  if (typeof d !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d)) return null;
+  const a = +d.slice(0, 4), m = +d.slice(5, 7), j = +d.slice(8, 10);
+  const x = new Date(Date.UTC(a, m - 1, j));
+  return a >= 2000 && a <= 2100 && x.getUTCMonth() === m - 1 && x.getUTCDate() === j ? d : null;
+}
+
+function erreurLecture(message, statut) { const e = new Error(message); e.statut = statut; return e; }
+
+// Type reel par signature (pas par extension ni par en-tete). null = format non lu.
+function blocDepuisBuffer(buf) {
+  const b64 = buf.toString('base64');
+  if (buf.slice(0, 4).toString('latin1') === '%PDF') return { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: b64 } };
+  if (buf[0] === 0xFF && buf[1] === 0xD8) return { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } };
+  if (buf.slice(1, 4).toString('latin1') === 'PNG') return { type: 'image', source: { type: 'base64', media_type: 'image/png', data: b64 } };
+  if (buf.slice(8, 12).toString('latin1') === 'WEBP') return { type: 'image', source: { type: 'base64', media_type: 'image/webp', data: b64 } };
+  return null;
+}
+
+// Controle taille + format ; renvoie le bloc ou leve une erreur avec .statut
+function preparerBloc(buf) {
+  if (buf.length > TAILLE_MAX) throw erreurLecture('Fichier trop lourd (20 Mo max)', 413);
+  const bloc = blocDepuisBuffer(buf);
+  if (!bloc) throw erreurLecture('Format non lu (PDF, JPEG, PNG ou WEBP)', 415);
+  if (bloc.type === 'image' && buf.length > TAILLE_MAX_IMAGE) throw erreurLecture('Photo trop lourde (3,7 Mo max) : redeposer depuis l\'app (compression auto)', 413);
+  return bloc;
+}
+
+async function appelClaude(cle, bloc, fournisseurs, avecRepli, signal) {
+  const corps = {
+    model: MODELE,
+    max_tokens: 16000,
+    output_config: { effort: 'medium', format: { type: 'json_schema', schema: SCHEMA } },
+    messages: [{ role: 'user', content: [bloc, { type: 'text', text: consigne(fournisseurs) }] }]
+  };
+  const entetes = { 'Content-Type': 'application/json', 'x-api-key': cle, 'anthropic-version': '2023-06-01' };
+  if (avecRepli) {
+    // Repli serveur si le modele refuse (politique de securite) : meme requete
+    // relancee sur un autre modele, dans le meme appel.
+    corps.fallbacks = 'default';
+    entetes['anthropic-beta'] = 'server-side-fallback-2026-07-01';
+  }
+  return fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers: entetes, body: JSON.stringify(corps), signal: signal });
+}
+
+// Lecture complete. delaiMs : abandon au-dela (statut 504). Renvoie { lu, modele }.
+async function lireAvecClaude(cle, bloc, fournisseurs, delaiMs) {
+  const ctrl = new AbortController();
+  const minuteur = setTimeout(function () { ctrl.abort(); }, Math.max(5000, delaiMs));
+  try {
+    let rep;
+    try { rep = await appelClaude(cle, bloc, fournisseurs, true, ctrl.signal); }
+    catch (e) { throw erreurLecture(ctrl.signal.aborted ? 'Lecture IA trop longue : cliquer « Relire »' : 'Lecture IA injoignable', 504); }
+    if (rep.status === 400) {
+      // Repli serveur non accepte avec ce format de sortie : on relance sans.
+      const txt = await rep.text();
+      // 400 = document refuse (PDF protege, trop de pages, corrompu) : DEFINITIF,
+      // jamais relu (422), contrairement a une panne passagere (502/504)
+      if (!/fallback/i.test(txt)) throw erreurLecture('Document non lisible par l\'IA : ' + txt.slice(0, 200), 422);
+      try { rep = await appelClaude(cle, bloc, fournisseurs, false, ctrl.signal); }
+      catch (e) { throw erreurLecture('Lecture IA trop longue : cliquer « Relire »', 504); }
+    }
+    if (!rep.ok) { const txt = await rep.text(); throw erreurLecture('Lecture IA indisponible : ' + txt.slice(0, 200), 502); }
+    let data;
+    try { data = await rep.json(); } catch (e) { throw erreurLecture(ctrl.signal.aborted ? 'Lecture IA trop longue : cliquer « Relire »' : 'Reponse IA illisible', ctrl.signal.aborted ? 504 : 502); }
+    if (data.stop_reason === 'refusal') throw erreurLecture('Document refuse par l\'IA', 422);
+    if (data.stop_reason === 'max_tokens') throw erreurLecture('Facture trop longue pour une lecture complete', 422);
+    const texte = (data.content || []).filter(function (b) { return b.type === 'text'; }).map(function (b) { return b.text; }).join('');
+    let lu;
+    try { lu = JSON.parse(texte); } catch (e) { throw erreurLecture('Reponse IA illisible', 502); }
+    return { lu: lu, modele: data.model || MODELE };
+  } finally { clearTimeout(minuteur); }
+}
+
+// Champs pre-remplis de factures_compta (la comptable verifie a l'ecran)
+function champsDepuisLecture(lu, modele, luPar) {
+  const ttc = nombre(lu.total_ttc), ht = nombre(lu.total_ht), tgc = nombre(lu.total_tgc);
+  // Avoir => montants TOUJOURS negatifs, meme si l'IA les a deja lus negatifs
+  const signe = function (v) { return v == null ? 0 : (lu.est_avoir ? -Math.abs(v) : v); };
+  const tauxPrincipal = Array.isArray(lu.tgc) && lu.tgc.length ? lu.tgc.slice().sort(function (a, b) { return (b.montant || 0) - (a.montant || 0); })[0].taux : null;
+  const lecture = Object.assign({}, lu, { modele: modele, lu_par: luPar });
+  return {
+    ia_statut: 'ok',
+    ia_lecture: lecture,
+    ia_lu_le: new Date().toISOString(),
+    fournisseur_nom: (lu.fournisseur_connu || lu.fournisseur_nom || '').slice(0, 120) || null,
+    reference: lu.numero_facture ? String(lu.numero_facture).slice(0, 60) : null,
+    date_facture: dateOk(lu.date_facture),
+    echeance: dateOk(lu.date_echeance),
+    ht: signe(ht),
+    tva: signe(tgc),
+    ttc: signe(ttc),
+    tgc_taux: TAUX_TGC.indexOf(tauxPrincipal) >= 0 ? tauxPrincipal : null,
+    libelle: Array.isArray(lu.lignes) ? lu.lignes.slice(0, 3).map(function (l) { return l.designation; }).join(', ').slice(0, 200) : null
+  };
+}
+
+module.exports = { MODELE, SCHEMA, preparerBloc, lireAvecClaude, champsDepuisLecture, dateOk, erreurLecture };
