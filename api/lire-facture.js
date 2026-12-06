@@ -86,7 +86,7 @@ module.exports = async function handler(req, res) {
 
   const debut = Date.now();
   try {
-    const fr = await fetch(URL_SB + '/rest/v1/factures_compta?id=eq.' + id + '&select=id,fichier_path,nom_fichier,ecriture_piece,ia_lecture,reference,source,date_reception,uploaded_by', { headers: H });
+    const fr = await fetch(URL_SB + '/rest/v1/factures_compta?id=eq.' + id + '&select=id,fichier_path,nom_fichier,ecriture_piece,ia_lecture,reference,source,date_reception,uploaded_by,boites_recues,mail_message_id', { headers: H });
     const rows = await fr.json().catch(function () { return []; });
     const f = Array.isArray(rows) ? rows[0] : null;
     if (!f) return res.status(404).json({ error: 'Facture introuvable' });
@@ -94,7 +94,15 @@ module.exports = async function handler(req, res) {
     if (!f.fichier_path) return res.status(400).json({ error: 'Aucun fichier joint a cette facture' });
     if (!cheminOk(f.fichier_path)) { await patch({ ia_statut: 'erreur' }); return res.status(400).json({ error: 'Chemin de fichier non autorise' }); }
 
-    await patch({ ia_statut: 'en_cours' });
+    if (body.auto) {
+      // Relecture automatique (ouverture de l'ecran) : une seule a la fois par
+      // facture, sinon deux postes creeraient deux fois les factures separees
+      const pr = await fetch(URL_SB + '/rest/v1/factures_compta?id=eq.' + id + '&ecriture_piece=is.null&or=(ia_statut.is.null,ia_statut.neq.en_cours)', {
+        method: 'PATCH', headers: Object.assign({ 'Content-Type': 'application/json', Prefer: 'return=representation' }, H), body: JSON.stringify({ ia_statut: 'en_cours' })
+      });
+      const pris = pr.ok ? await pr.json().catch(function () { return []; }) : [];
+      if (!Array.isArray(pris) || !pris.length) return res.status(409).json({ error: 'Lecture deja en cours sur un autre poste' });
+    } else await patch({ ia_statut: 'en_cours' });
 
     const chemin = String(f.fichier_path).split('/').map(encodeURIComponent).join('/');
     const fic = await fetch(URL_SB + '/storage/v1/object/factures-fournisseurs/' + chemin, { headers: H });
@@ -126,7 +134,8 @@ module.exports = async function handler(req, res) {
           method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json', Prefer: 'return=representation' }, H),
           body: JSON.stringify(Object.assign({}, c, {
             statut: 'nouvelle', source: f.source || 'depot', fichier_path: f.fichier_path, nom_fichier: f.nom_fichier,
-            date_reception: f.date_reception, uploaded_by: f.uploaded_by || qui.email
+            date_reception: f.date_reception, uploaded_by: f.uploaded_by || qui.email,
+            boites_recues: f.boites_recues || null, mail_message_id: f.mail_message_id || null
           }))
         });
         const rows2 = await ins.json().catch(function () { return []; });
