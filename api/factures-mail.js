@@ -59,8 +59,10 @@ function epochNC(jour) {
 }
 function nomPropre(s) { return String(s || 'piece').replace(/[^a-zA-Z0-9._-]/g, '_').slice(-80) || 'piece'; }
 // Tri d'une facture lue : motif d'exclusion, ou null si elle entre
+// (« pas_facture » = ancienne regle, avant assurances et releves valant facture :
+// ces documents-la sont relus une fois, voir reprendreAnciensTri)
 function motifTri(lu, pro) {
-  if (!lu.est_facture) return 'pas_facture';
+  if (!lu.est_facture) return lu.type_document === 'releve_compte' ? 'releve_compte' : 'non_facture';
   if (lu.emetteur_est_wallis) return 'emise_par_wallis';
   if (lu.destinataire_est_wallis === 'non') return 'autre_destinataire';
   if (lu.destinataire_est_wallis !== 'oui' && !pro) return 'destinataire_illisible';
@@ -146,6 +148,36 @@ module.exports = async function handler(req, res) {
     const s = {}; (Array.isArray(fr.data) ? fr.data : []).forEach(function (x) { if (nomSain(x.fournisseur_nom)) s[x.fournisseur_nom] = 1; });
     fournisseurs = Object.keys(s).slice(0, 400);
   }
+
+  // Reprise unique : documents ecartes « pas une facture » par l'ancienne regle
+  // (avis d'echeance d'assurance, releves valant facture...) -> on efface leur
+  // trace (et celle de leurs copies dans les autres boites) et on remet la boite
+  // a relire depuis la date de reprise. Les emails deja traites sont sautes.
+  async function reprendreAnciensTri() {
+    const r = await sb('factures_mail_pieces?resultat=eq.ignoree&motif=eq.pas_facture&select=boite,message_id,sha256&limit=1000');
+    const vieux = Array.isArray(r.data) ? r.data : [];
+    if (!vieux.length) return;
+    const shas = {}, msgs = {}, bx = {};
+    vieux.forEach(function (x) { if (x.sha256) shas[x.sha256] = 1; msgs[x.boite + '|' + x.message_id] = x; bx[x.boite] = 1; });
+    const ls = Object.keys(shas);
+    for (let i = 0; i < ls.length; i += 50) {
+      const lot = ls.slice(i, i + 50);
+      // Copies du meme fichier ailleurs (« deja_vu ») : elles aussi a relire
+      const c = await sb('factures_mail_pieces?resultat=eq.ignoree&sha256=in.(' + lot.join(',') + ')&select=boite,message_id');
+      (Array.isArray(c.data) ? c.data : []).forEach(function (x) { msgs[x.boite + '|' + x.message_id] = x; bx[x.boite] = 1; });
+      await sb('factures_mail_pieces?resultat=eq.ignoree&sha256=in.(' + lot.join(',') + ')', { method: 'DELETE', headers: { Prefer: 'return=minimal' } });
+    }
+    const lm = Object.keys(msgs);
+    for (let i = 0; i < lm.length; i++) {
+      const x = msgs[lm[i]];
+      await sb('factures_mail_pieces?boite=eq.' + encodeURIComponent(x.boite) + '&message_id=eq.' + encodeURIComponent(x.message_id) + '&part_id=eq.*', { method: 'DELETE', headers: { Prefer: 'return=minimal' } });
+    }
+    const lb = Object.keys(bx);
+    for (let i = 0; i < lb.length; i++) {
+      await sb('factures_mail_boites?adresse=eq.' + encodeURIComponent(lb[i]), { method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: JSON.stringify({ dernier_scan_le: null }) });
+    }
+  }
+  await reprendreAnciensTri().catch(function () {});
 
   const bq = await sb('factures_mail_boites?actif=eq.true&order=dernier_scan_le.asc.nullsfirst');
   if (!bq.ok) return res.status(503).json({ error: 'Table factures_mail_boites absente : executer lot2_factures_mail.sql' });

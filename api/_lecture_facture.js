@@ -10,11 +10,13 @@ const TAUX_TGC = [0, 3, 6, 11, 22];
 const SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['est_facture', 'est_avoir', 'emetteur_est_wallis', 'destinataire_nom', 'destinataire_ridet', 'destinataire_est_wallis',
+  required: ['type_document', 'est_facture', 'est_avoir', 'emetteur_est_wallis', 'destinataire_nom', 'destinataire_ridet', 'destinataire_est_wallis',
     'fournisseur_nom', 'fournisseur_connu', 'ridet', 'numero_facture',
     'date_facture', 'date_echeance', 'devise', 'lignes', 'total_ht', 'tgc', 'total_tgc', 'total_ttc', 'remarque'],
   properties: {
-    est_facture: { type: 'boolean', description: 'true si le document est une facture ou un avoir (pas un devis, bon de livraison, bon de commande, relance, releve, publicite, ticket non nominatif)' },
+    type_document: { type: 'string', enum: ['facture', 'avoir', 'assurance', 'releve_facture', 'releve_compte', 'devis', 'autre'],
+      description: 'assurance = avis d\'echeance / appel de cotisation / quittance de prime ; releve_facture = releve qui VAUT facture (consommation, carte carburant, telephone : montant a payer, sans facture separee) ; releve_compte = recapitulatif de factures envoyees a part' },
+    est_facture: { type: 'boolean', description: 'true pour une facture, un avoir, un document d\'assurance a payer (avis d\'echeance, appel de cotisation, quittance) ou un releve qui vaut facture ; false pour un releve de compte recapitulatif, un devis, bon de livraison, bon de commande, relance, publicite, ticket non nominatif' },
     est_avoir: { type: 'boolean' },
     emetteur_est_wallis: { type: 'boolean', description: 'true si la facture est EMISE par Wallis-Label (facture client), false si elle est recue d\'un fournisseur' },
     destinataire_nom: { type: ['string', 'null'], description: 'Client facture (bloc « facture a » / « client » / « doit »), tel qu\'imprime' },
@@ -79,7 +81,9 @@ function consigne(fournisseurs) {
     'Pour un avoir, garde les montants positifs et mets est_avoir a true. Dates au format AAAA-MM-JJ (les dates imprimees sont en jour/mois/annee). ' +
     'Indique a qui la facture est adressee (destinataire) : seule une facture adressee a la societe Wallis-Label est destinee a sa comptabilite. ' +
     'Un fichier peut contenir PLUSIEURS factures (numeros differents, souvent une par page) : mets une entree par facture dans « factures », avec ses pages. ' +
-    'Une facture sur plusieurs pages = une seule entree. Un releve de compte ou une liste recapitulative de factures n\'est PAS une facture (une seule entree, est_facture false). ' +
+    'Une facture sur plusieurs pages = une seule entree. Les assurances empilent souvent plusieurs avis d\'echeance (un par contrat ou vehicule) dans un meme fichier : une entree par avis, chacun est a payer (est_facture true, numero = n° d\'avis ou de quittance, sinon n° de contrat). ' +
+    'Un releve qui VAUT facture (consommation, carte carburant, telephone : montant a payer, pas de facture separee) est une facture. ' +
+    'Un releve de compte qui recapitule des factures envoyees a part n\'est PAS une facture (une seule entree, est_facture false, type releve_compte) : le compter ferait un doublon. ' +
     'Document qui n\'est pas une facture : une seule entree avec est_facture false. Lignes : les 15 principales au plus par facture.\n' +
     'fournisseur_connu : si l\'emetteur correspond a un nom de la liste ci-dessous (meme entreprise, ecriture differente), recopie ce nom exactement ; sinon null.\n' +
     'Fournisseurs connus : ' + (liste || '(aucun)');
