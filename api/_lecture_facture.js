@@ -10,12 +10,13 @@ const TAUX_TGC = [0, 3, 6, 11, 22];
 const SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['type_document', 'est_facture', 'est_avoir', 'emetteur_est_wallis', 'destinataire_nom', 'destinataire_ridet', 'destinataire_est_wallis',
+  required: ['type_document', 'manuscrite', 'est_facture', 'est_avoir', 'emetteur_est_wallis', 'destinataire_nom', 'destinataire_ridet', 'destinataire_est_wallis',
     'fournisseur_nom', 'fournisseur_connu', 'ridet', 'numero_facture',
     'date_facture', 'date_echeance', 'devise', 'lignes', 'total_ht', 'tgc', 'total_tgc', 'total_ttc', 'remarque'],
   properties: {
     type_document: { type: 'string', enum: ['facture', 'avoir', 'assurance', 'releve_facture', 'releve_compte', 'devis', 'autre'],
       description: 'assurance = avis d\'echeance / appel de cotisation / quittance de prime ; releve_facture = releve qui VAUT facture (consommation, carte carburant, telephone : montant a payer, sans facture separee) ; releve_compte = recapitulatif de factures envoyees a part' },
+    manuscrite: { type: 'boolean', description: 'true si la facture est ecrite a la main (carnet a souche)' },
     est_facture: { type: 'boolean', description: 'true pour une facture, un avoir, un document d\'assurance a payer (avis d\'echeance, appel de cotisation, quittance) ou un releve qui vaut facture ; false pour un releve de compte recapitulatif, un devis, bon de livraison, bon de commande, relance, publicite, ticket non nominatif' },
     est_avoir: { type: 'boolean' },
     emetteur_est_wallis: { type: 'boolean', description: 'true si la facture est EMISE par Wallis-Label (facture client), false si elle est recue d\'un fournisseur' },
@@ -86,6 +87,12 @@ function consigne(fournisseurs) {
     'date_facture et date_echeance = date d\'echeance (debut de la periode) quand aucune date d\'emission n\'est imprimee ; total_ttc = « a payer TTC » ; ' +
     'les taxes d\'assurance (taxes, FGAT, FGTI) ne sont PAS de la TGC : tgc vide, total_tgc 0, total_ht = total_ttc ; ' +
     'une ligne par avis : type de contrat, vehicule ou bien assure, immatriculation, periode. ' +
+    'FACTURE ECRITE A LA MAIN (carnet a souche d\'un artisan ou d\'un particulier) : c\'est une vraie facture (est_facture true, manuscrite true). ' +
+    'Le fournisseur est le nom ecrit a la main en haut (personne ou entreprise, avec sa commune), PAS le nom de l\'imprimeur du carnet ; le numero est celui de la case « N° » ; ' +
+    'le destinataire est dans la case « adresse de facturation ». Lis chaque ligne (designation, quantite x prix = montant). ' +
+    'Pour le total, croise trois sources : la case total, la somme ecrite en toutes lettres (« arretee a la somme de... ») et l\'addition des lignes ; ' +
+    'retiens le montant sur lequel au moins deux sources s\'accordent, et signale dans remarque tout chiffre douteux ou toute source qui differe. ' +
+    'Cases HT et TVA vides ou barrees : pas de TGC (tgc vide, total_tgc 0, total_ht = total_ttc). Un chiffre vraiment illisible reste null : ne devine pas.\n' +
     'fournisseur_connu : si « ASSURANCES » est dans la liste des fournisseurs connus, mets-le pour tout document d\'assurance (assureur ou courtier). ' +
     'Un releve qui VAUT facture (consommation, carte carburant, telephone : montant a payer, pas de facture separee) est une facture. ' +
     'Un releve de compte qui recapitule des factures envoyees a part n\'est PAS une facture (une seule entree, est_facture false, type releve_compte) : le compter ferait un doublon. ' +
@@ -180,7 +187,10 @@ function champsDepuisLecture(lu, modele, luPar, partie) {
   const ttc = nombre(lu.total_ttc);
   // Assurance : pas de TGC (taxes d'assurance incluses) -> HT = TTC, TGC = 0
   const assur = lu.type_document === 'assurance';
-  const ht = assur && ttc != null ? ttc : nombre(lu.total_ht), tgc = assur ? 0 : nombre(lu.total_tgc);
+  const tgc = assur ? 0 : nombre(lu.total_tgc);
+  // HT absent (facture a la main, ticket) mais TTC lu : HT = TTC - TGC
+  let ht = assur && ttc != null ? ttc : nombre(lu.total_ht);
+  if (ht == null && ttc != null) ht = ttc - (tgc || 0);
   // Avoir => montants TOUJOURS negatifs, meme si l'IA les a deja lus negatifs
   const signe = function (v) { return v == null ? 0 : (lu.est_avoir ? -Math.abs(v) : v); };
   const tauxPrincipal = Array.isArray(lu.tgc) && lu.tgc.length ? lu.tgc.slice().sort(function (a, b) { return (b.montant || 0) - (a.montant || 0); })[0].taux : null;
