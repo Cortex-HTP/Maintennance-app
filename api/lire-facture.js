@@ -25,7 +25,8 @@ const DELAI_IA_MS = 50000;                  // Vercel coupe a 60 s : on abandonn
 const TAUX_TGC = [0, 3, 6, 11, 22];
 
 function origineAutorisee(o) {
-  return /^https:\/\/(compta|comptabilite)[a-z0-9-]*\.vercel\.app$/.test(o) ||
+  // Domaine exact de l'APP Compta (comptabilite.vercel.app = app d'un tiers)
+  return o === 'https://comptabilite-wallislabel.vercel.app' ||
     /^https:\/\/maintennance-app[a-z0-9-]*\.vercel\.app$/.test(o) ||
     /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(o);
 }
