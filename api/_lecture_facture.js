@@ -191,6 +191,8 @@ function champsDepuisLecture(lu, modele, luPar, partie) {
   // HT absent (facture a la main, ticket) mais TTC lu : HT = TTC - TGC
   let ht = assur && ttc != null ? ttc : nombre(lu.total_ht);
   if (ht == null && ttc != null) ht = ttc - (tgc || 0);
+  // Pas de TGC : le HT est le TTC (regle Tom 2026-12-07). Un HT LU different du TTC
+  // n'est pas ecrase : l'APP Compta bloque la facture pour verification.
   // Avoir => montants TOUJOURS negatifs, meme si l'IA les a deja lus negatifs
   const signe = function (v) { return v == null ? 0 : (lu.est_avoir ? -Math.abs(v) : v); };
   const tauxPrincipal = Array.isArray(lu.tgc) && lu.tgc.length ? lu.tgc.slice().sort(function (a, b) { return (b.montant || 0) - (a.montant || 0); })[0].taux : null;
