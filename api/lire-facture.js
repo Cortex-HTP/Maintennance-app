@@ -34,6 +34,23 @@ function cheminOk(p) {
   return /^factures\/[^\\]+$/.test(s) && s.split('/').every(function (seg) { return seg && seg !== '.' && seg !== '..'; });
 }
 
+function normRef(s) { return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); }
+
+// Quelle facture du fichier va sur cette ligne ?
+// - ligne deja issue d'un fichier a plusieurs factures (relecture) : la meme
+//   (meme n° de facture, sinon meme rang), jamais de nouvelles lignes ;
+// - 1re lecture : la 1re facture, et les suivantes deviennent de nouvelles lignes.
+function choisirPartie(liste, f) {
+  const avant = f.ia_lecture && f.ia_lecture.partie;
+  if (avant && avant.total > 1) {
+    const ref = normRef(f.reference);
+    let k = ref ? liste.findIndex(function (x) { return normRef(x.numero_facture) === ref; }) : -1;
+    if (k < 0) k = Math.min(Math.max(0, (avant.n || 1) - 1), liste.length - 1);
+    return { lu: liste[k], partie: { n: avant.n, total: avant.total }, nouvelles: false };
+  }
+  return { lu: liste[0], partie: { n: 1, total: liste.length }, nouvelles: liste.length > 1 };
+}
+
 module.exports = async function handler(req, res) {
   const o = String(req.headers.origin || '');
   if (origineAutorisee(o)) { res.setHeader('Access-Control-Allow-Origin', o); res.setHeader('Vary', 'Origin'); }
@@ -69,7 +86,7 @@ module.exports = async function handler(req, res) {
 
   const debut = Date.now();
   try {
-    const fr = await fetch(URL_SB + '/rest/v1/factures_compta?id=eq.' + id + '&select=id,fichier_path,nom_fichier,ecriture_piece', { headers: H });
+    const fr = await fetch(URL_SB + '/rest/v1/factures_compta?id=eq.' + id + '&select=id,fichier_path,nom_fichier,ecriture_piece,ia_lecture,reference,source,date_reception,uploaded_by', { headers: H });
     const rows = await fr.json().catch(function () { return []; });
     const f = Array.isArray(rows) ? rows[0] : null;
     if (!f) return res.status(404).json({ error: 'Facture introuvable' });
@@ -93,12 +110,30 @@ module.exports = async function handler(req, res) {
       return res.status(e.statut || 500).json({ error: e.message });
     }
 
-    const champs = champsDepuisLecture(lecture.lu, lecture.modele, qui.email);
+    const choix = choisirPartie(lecture.liste, f);
+    const champs = champsDepuisLecture(choix.lu, lecture.modele, qui.email, choix.partie);
     if (!(await patch(champs))) {
       await patch({ ia_statut: 'erreur' });
       return res.status(409).json({ error: 'Lecture faite mais non enregistree (facture comptabilisee entre-temps, ou champ refuse)' });
     }
-    return res.status(200).json({ ok: true, facture_id: id, lecture: champs.ia_lecture, champs: champs });
+    // 1re lecture d'un fichier a plusieurs factures : une ligne de plus par facture
+    // (meme fichier, sans empreinte : l'empreinte reste sur la 1re ligne)
+    const ajoutees = [];
+    if (choix.nouvelles) {
+      for (let i = 1; i < lecture.liste.length; i++) {
+        const c = champsDepuisLecture(lecture.liste[i], lecture.modele, qui.email, { n: i + 1, total: lecture.liste.length });
+        const ins = await fetch(URL_SB + '/rest/v1/factures_compta', {
+          method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json', Prefer: 'return=representation' }, H),
+          body: JSON.stringify(Object.assign({}, c, {
+            statut: 'nouvelle', source: f.source || 'depot', fichier_path: f.fichier_path, nom_fichier: f.nom_fichier,
+            date_reception: f.date_reception, uploaded_by: f.uploaded_by || qui.email
+          }))
+        });
+        const rows2 = await ins.json().catch(function () { return []; });
+        if (ins.ok && Array.isArray(rows2) && rows2[0]) ajoutees.push(rows2[0].id);
+      }
+    }
+    return res.status(200).json({ ok: true, facture_id: id, lecture: champs.ia_lecture, champs: champs, nb_factures: lecture.liste.length, ajoutees: ajoutees });
   } catch (e) {
     await patch({ ia_statut: 'erreur' }).catch(function () {});
     return res.status(500).json({ error: 'Erreur interne', detail: (e && e.message) || String(e) });

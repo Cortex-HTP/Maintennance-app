@@ -58,6 +58,14 @@ function epochNC(jour) {
   return Math.floor((Date.UTC(+p[0], +p[1] - 1, +p[2]) - 11 * 3600000) / 1000);
 }
 function nomPropre(s) { return String(s || 'piece').replace(/[^a-zA-Z0-9._-]/g, '_').slice(-80) || 'piece'; }
+// Tri d'une facture lue : motif d'exclusion, ou null si elle entre
+function motifTri(lu, pro) {
+  if (!lu.est_facture) return 'pas_facture';
+  if (lu.emetteur_est_wallis) return 'emise_par_wallis';
+  if (lu.destinataire_est_wallis === 'non') return 'autre_destinataire';
+  if (lu.destinataire_est_wallis !== 'oui' && !pro) return 'destinataire_illisible';
+  return null;
+}
 function erreurPassagere(message) { return Object.assign(new Error(message), { transitoire: true }); }
 
 // Pieces jointes utiles d'un message (PDF / photos ; logos et signatures ecartes)
@@ -210,22 +218,22 @@ module.exports = async function handler(req, res) {
       await noterPiece(boite, m.id, p.partId, { sha256: sha, resultat: 'ignoree', motif: e.statut === 422 ? 'illisible_par_ia' : 'format' });
       st.ignores++; return;
     }
-    const lu = lecture.lu;
-
-    // 3. Tri : rien de perso ni de parasite ne doit entrer
-    let motif = null;
-    if (!lu.est_facture) motif = 'pas_facture';
-    else if (lu.emetteur_est_wallis) motif = 'emise_par_wallis';
-    else if (lu.destinataire_est_wallis === 'non') motif = 'autre_destinataire';
-    else if (lu.destinataire_est_wallis !== 'oui' && !pro) motif = 'destinataire_illisible';
-    if (motif) {
-      await noterPiece(boite, m.id, p.partId, { sha256: sha, resultat: 'ignoree', motif: motif });
+    // 3. Tri, facture par facture (un PDF peut en contenir plusieurs) :
+    // rien de perso ni de parasite ne doit entrer
+    const total = lecture.liste.length;
+    const gardees = [];
+    let motif1 = null;
+    lecture.liste.forEach(function (lu, i) {
+      const motif = motifTri(lu, pro);
+      if (motif) { if (!motif1) motif1 = motif; return; }
+      gardees.push({ lu: lu, n: i + 1 });
+    });
+    if (!gardees.length) {
+      await noterPiece(boite, m.id, p.partId, { sha256: sha, resultat: 'ignoree', motif: motif1 });
       st.ignores++; return;
     }
-    const aTrier = lu.destinataire_est_wallis !== 'oui';
 
-    // 4. Fichier range, puis insertion atomique (doublons tranches en base)
-    const champs = champsDepuisLecture(lu, lecture.modele, 'mail:' + boite);
+    // 4. Fichier range UNE fois, puis une insertion atomique par facture (doublons tranches en base)
     const ext = typeBloc === 'document' ? 'pdf' : (p.mime === 'image/png' ? 'png' : (p.mime === 'image/webp' ? 'webp' : 'jpg'));
     const nomFic = nomPropre(String(p.nom || '').replace(/\.[a-z0-9]+$/i, '')) + '.' + ext;
     const chemin = 'factures/mail/' + Date.now() + '_' + sha.slice(0, 8) + '_' + nomFic;
@@ -233,22 +241,36 @@ module.exports = async function handler(req, res) {
       method: 'POST', headers: Object.assign({ 'Content-Type': ext === 'pdf' ? 'application/pdf' : 'image/' + (ext === 'jpg' ? 'jpeg' : ext), 'x-upsert': 'false' }, H), body: buf
     });
     if (!up.ok) throw erreurPassagere('Stockage du fichier impossible (' + up.status + ')');
-    const ins = await sb('rpc/fa_inserer_facture_mail', { method: 'POST', body: JSON.stringify({ p: Object.assign({}, champs, {
-      fichier_path: chemin, nom_fichier: p.nom || nomFic, fichier_sha256: sha, boites_recues: [boite], mail_message_id: m.id,
-      date_reception: dateNC(Number(m.internalDate) || Date.now()), a_trier: aTrier,
-      a_trier_motif: aTrier ? 'Destinataire illisible sur la facture' : null, uploaded_by: 'mail:' + boite
-    }) }) });
-    if (!ins.ok || !ins.data || !ins.data.id) {
-      await supprimerFichier(chemin);
-      throw erreurPassagere('Enregistrement impossible : ' + JSON.stringify(ins.data).slice(0, 160));
+    let premiere = null, premiereTrier = false, nbNouvelles = 0, idDoublon = null;
+    for (let g = 0; g < gardees.length; g++) {
+      const lu = gardees[g].lu;
+      const aTrier = lu.destinataire_est_wallis !== 'oui';
+      const champs = champsDepuisLecture(lu, lecture.modele, 'mail:' + boite, { n: gardees[g].n, total: total });
+      const ins = await sb('rpc/fa_inserer_facture_mail', { method: 'POST', body: JSON.stringify({ p: Object.assign({}, champs, {
+        // L'empreinte du fichier ne va que sur la 1re facture (index unique) : les autres partagent le fichier
+        fichier_path: chemin, nom_fichier: p.nom || nomFic, fichier_sha256: nbNouvelles === 0 ? sha : null, boites_recues: [boite], mail_message_id: m.id,
+        date_reception: dateNC(Number(m.internalDate) || Date.now()), a_trier: aTrier,
+        a_trier_motif: aTrier ? 'Destinataire illisible sur la facture' : null, uploaded_by: 'mail:' + boite
+      }) }) });
+      if (!ins.ok || !ins.data || !ins.data.id) {
+        if (!nbNouvelles) {
+          await supprimerFichier(chemin);
+          throw erreurPassagere('Enregistrement impossible : ' + JSON.stringify(ins.data).slice(0, 160));
+        }
+        // Fichier deja utilise par une facture importee : on garde ce qui est entre
+        st.erreurs++; st.derniereErreur = 'Facture ' + gardees[g].n + '/' + total + ' non enregistree';
+        continue;
+      }
+      if (ins.data.doublon) { st.doublons++; if (!idDoublon) idDoublon = ins.data.id; continue; }
+      nbNouvelles++; st.factures++;
+      if (!premiere) { premiere = ins.data.id; premiereTrier = aTrier; }
     }
-    if (ins.data.doublon) {
+    if (!premiere) {
       await supprimerFichier(chemin);
-      await noterPiece(boite, m.id, p.partId, { sha256: sha, resultat: 'doublon_facture', facture_id: ins.data.id });
-      st.doublons++; return;
+      await noterPiece(boite, m.id, p.partId, { sha256: sha, resultat: 'doublon_facture', facture_id: idDoublon });
+      return;
     }
-    await noterPiece(boite, m.id, p.partId, { sha256: sha, resultat: aTrier ? 'a_trier' : 'importee', facture_id: ins.data.id });
-    st.factures++;
+    await noterPiece(boite, m.id, p.partId, { sha256: sha, resultat: premiereTrier ? 'a_trier' : 'importee', facture_id: premiere });
   }
 
   // ─── Un message ────────────────────────────────────────────────────

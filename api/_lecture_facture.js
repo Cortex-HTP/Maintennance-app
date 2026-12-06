@@ -57,8 +57,18 @@ const SCHEMA = {
     },
     total_tgc: { type: ['number', 'null'] },
     total_ttc: { type: ['number', 'null'], description: 'Net a payer TTC tel qu\'imprime' },
-    remarque: { type: ['string', 'null'], description: 'Doute de lecture ou point a verifier, sinon null' }
+    remarque: { type: ['string', 'null'], description: 'Doute de lecture ou point a verifier, sinon null' },
+    pages: { type: 'array', items: { type: 'integer' }, description: 'Pages du fichier occupees par cette facture (1 = premiere page)' }
   }
+};
+SCHEMA.required.push('pages');
+
+// Un fichier peut contenir PLUSIEURS factures : une entree par facture
+const SCHEMA_DOC = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['factures'],
+  properties: { factures: { type: 'array', items: SCHEMA } }
 };
 
 function consigne(fournisseurs) {
@@ -68,6 +78,9 @@ function consigne(fournisseurs) {
     'Recopie les valeurs IMPRIMEES, ne recalcule pas et n\'invente rien : si une valeur est illisible ou absente, mets null. ' +
     'Pour un avoir, garde les montants positifs et mets est_avoir a true. Dates au format AAAA-MM-JJ (les dates imprimees sont en jour/mois/annee). ' +
     'Indique a qui la facture est adressee (destinataire) : seule une facture adressee a la societe Wallis-Label est destinee a sa comptabilite. ' +
+    'Un fichier peut contenir PLUSIEURS factures (numeros differents, souvent une par page) : mets une entree par facture dans « factures », avec ses pages. ' +
+    'Une facture sur plusieurs pages = une seule entree. Un releve de compte ou une liste recapitulative de factures n\'est PAS une facture (une seule entree, est_facture false). ' +
+    'Document qui n\'est pas une facture : une seule entree avec est_facture false. Lignes : les 15 principales au plus par facture.\n' +
     'fournisseur_connu : si l\'emetteur correspond a un nom de la liste ci-dessous (meme entreprise, ecriture differente), recopie ce nom exactement ; sinon null.\n' +
     'Fournisseurs connus : ' + (liste || '(aucun)');
 }
@@ -107,7 +120,7 @@ async function appelClaude(cle, bloc, fournisseurs, avecRepli, signal) {
   const corps = {
     model: MODELE,
     max_tokens: 16000,
-    output_config: { effort: 'medium', format: { type: 'json_schema', schema: SCHEMA } },
+    output_config: { effort: 'medium', format: { type: 'json_schema', schema: SCHEMA_DOC } },
     messages: [{ role: 'user', content: [bloc, { type: 'text', text: consigne(fournisseurs) }] }]
   };
   const entetes = { 'Content-Type': 'application/json', 'x-api-key': cle, 'anthropic-version': '2023-06-01' };
@@ -143,19 +156,27 @@ async function lireAvecClaude(cle, bloc, fournisseurs, delaiMs) {
     if (data.stop_reason === 'refusal') throw erreurLecture('Document refuse par l\'IA', 422);
     if (data.stop_reason === 'max_tokens') throw erreurLecture('Facture trop longue pour une lecture complete', 422);
     const texte = (data.content || []).filter(function (b) { return b.type === 'text'; }).map(function (b) { return b.text; }).join('');
-    let lu;
-    try { lu = JSON.parse(texte); } catch (e) { throw erreurLecture('Reponse IA illisible', 502); }
-    return { lu: lu, modele: data.model || MODELE };
+    let doc;
+    try { doc = JSON.parse(texte); } catch (e) { throw erreurLecture('Reponse IA illisible', 502); }
+    const liste = doc && Array.isArray(doc.factures) ? doc.factures.filter(function (x) { return x && typeof x === 'object'; }) : [];
+    if (!liste.length) throw erreurLecture('Reponse IA vide', 502);
+    // lu = 1re facture (compatibilite), liste = toutes les factures du fichier
+    return { lu: liste[0], liste: liste, modele: data.model || MODELE };
   } finally { clearTimeout(minuteur); }
 }
 
 // Champs pre-remplis de factures_compta (la comptable verifie a l'ecran)
-function champsDepuisLecture(lu, modele, luPar) {
+// partie (optionnel) : { n, total } quand le fichier contient plusieurs factures
+function champsDepuisLecture(lu, modele, luPar, partie) {
   const ttc = nombre(lu.total_ttc), ht = nombre(lu.total_ht), tgc = nombre(lu.total_tgc);
   // Avoir => montants TOUJOURS negatifs, meme si l'IA les a deja lus negatifs
   const signe = function (v) { return v == null ? 0 : (lu.est_avoir ? -Math.abs(v) : v); };
   const tauxPrincipal = Array.isArray(lu.tgc) && lu.tgc.length ? lu.tgc.slice().sort(function (a, b) { return (b.montant || 0) - (a.montant || 0); })[0].taux : null;
   const lecture = Object.assign({}, lu, { modele: modele, lu_par: luPar });
+  if (partie && partie.total > 1) {
+    const pages = (Array.isArray(lu.pages) ? lu.pages : []).filter(function (p) { return Number.isInteger(p) && p > 0 && p < 1000; });
+    lecture.partie = { n: partie.n, total: partie.total, pages: pages };
+  }
   return {
     ia_statut: 'ok',
     ia_lecture: lecture,
@@ -172,4 +193,4 @@ function champsDepuisLecture(lu, modele, luPar) {
   };
 }
 
-module.exports = { MODELE, SCHEMA, preparerBloc, lireAvecClaude, champsDepuisLecture, dateOk, erreurLecture };
+module.exports = { MODELE, SCHEMA, SCHEMA_DOC, preparerBloc, lireAvecClaude, champsDepuisLecture, dateOk, erreurLecture };
