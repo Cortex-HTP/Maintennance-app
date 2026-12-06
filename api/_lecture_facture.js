@@ -81,7 +81,12 @@ function consigne(fournisseurs) {
     'Pour un avoir, garde les montants positifs et mets est_avoir a true. Dates au format AAAA-MM-JJ (les dates imprimees sont en jour/mois/annee). ' +
     'Indique a qui la facture est adressee (destinataire) : seule une facture adressee a la societe Wallis-Label est destinee a sa comptabilite. ' +
     'Un fichier peut contenir PLUSIEURS factures (numeros differents, souvent une par page) : mets une entree par facture dans « factures », avec ses pages. ' +
-    'Une facture sur plusieurs pages = une seule entree. Les assurances empilent souvent plusieurs avis d\'echeance (un par contrat ou vehicule) dans un meme fichier : une entree par avis, chacun est a payer (est_facture true, numero = n° d\'avis ou de quittance, sinon n° de contrat). ' +
+    'Une facture sur plusieurs pages = une seule entree. Les assurances empilent souvent plusieurs avis d\'echeance (un par contrat ou vehicule) dans un meme fichier : une entree par avis, chacun est a payer (est_facture true, type assurance). ' +
+    'Pour un avis d\'echeance d\'assurance : numero_facture = n° de contrat suivi d\'un tiret et de l\'annee de debut de la periode assuree (ex. NC100019208AUT-2027) ; ' +
+    'date_facture et date_echeance = date d\'echeance (debut de la periode) quand aucune date d\'emission n\'est imprimee ; total_ttc = « a payer TTC » ; ' +
+    'les taxes d\'assurance (taxes, FGAT, FGTI) ne sont PAS de la TGC : tgc vide, total_tgc 0, total_ht = total_ttc ; ' +
+    'une ligne par avis : type de contrat, vehicule ou bien assure, immatriculation, periode. ' +
+    'fournisseur_connu : si « ASSURANCES » est dans la liste des fournisseurs connus, mets-le pour tout document d\'assurance (assureur ou courtier). ' +
     'Un releve qui VAUT facture (consommation, carte carburant, telephone : montant a payer, pas de facture separee) est une facture. ' +
     'Un releve de compte qui recapitule des factures envoyees a part n\'est PAS une facture (une seule entree, est_facture false, type releve_compte) : le compter ferait un doublon. ' +
     'Document qui n\'est pas une facture : une seule entree avec est_facture false. Lignes : les 15 principales au plus par facture.\n' +
@@ -172,7 +177,10 @@ async function lireAvecClaude(cle, bloc, fournisseurs, delaiMs) {
 // Champs pre-remplis de factures_compta (la comptable verifie a l'ecran)
 // partie (optionnel) : { n, total } quand le fichier contient plusieurs factures
 function champsDepuisLecture(lu, modele, luPar, partie) {
-  const ttc = nombre(lu.total_ttc), ht = nombre(lu.total_ht), tgc = nombre(lu.total_tgc);
+  const ttc = nombre(lu.total_ttc);
+  // Assurance : pas de TGC (taxes d'assurance incluses) -> HT = TTC, TGC = 0
+  const assur = lu.type_document === 'assurance';
+  const ht = assur && ttc != null ? ttc : nombre(lu.total_ht), tgc = assur ? 0 : nombre(lu.total_tgc);
   // Avoir => montants TOUJOURS negatifs, meme si l'IA les a deja lus negatifs
   const signe = function (v) { return v == null ? 0 : (lu.est_avoir ? -Math.abs(v) : v); };
   const tauxPrincipal = Array.isArray(lu.tgc) && lu.tgc.length ? lu.tgc.slice().sort(function (a, b) { return (b.montant || 0) - (a.montant || 0); })[0].taux : null;
@@ -192,7 +200,7 @@ function champsDepuisLecture(lu, modele, luPar, partie) {
     ht: signe(ht),
     tva: signe(tgc),
     ttc: signe(ttc),
-    tgc_taux: TAUX_TGC.indexOf(tauxPrincipal) >= 0 ? tauxPrincipal : null,
+    tgc_taux: assur ? 0 : (TAUX_TGC.indexOf(tauxPrincipal) >= 0 ? tauxPrincipal : null),
     libelle: Array.isArray(lu.lignes) ? lu.lignes.slice(0, 3).map(function (l) { return l.designation; }).join(', ').slice(0, 200) : null
   };
 }
