@@ -27,7 +27,7 @@
 const crypto = require('crypto');
 const { identiteAdmin, urlSupabase } = require('./_identite');
 const { jetonGoogle, SCOPE_GMAIL, adresseDuDomaine } = require('./_google');
-const { preparerBloc, lireAvecClaude, champsDepuisLecture } = require('./_lecture_facture');
+const { preparerBloc, lireAvecClaude, champsDepuisLecture, decouperPdf } = require('./_lecture_facture');
 
 const GMAIL = 'https://gmail.googleapis.com/gmail/v1/users/me';
 const BUDGET_MS = 52000;        // Vercel coupe a 60 s
@@ -265,40 +265,60 @@ module.exports = async function handler(req, res) {
       st.ignores++; return;
     }
 
-    // 4. Fichier range UNE fois, puis une insertion atomique par facture (doublons tranches en base)
+    // 4. Fichiers : un PDF a plusieurs factures est DECOUPE (chaque facture a
+    // son fichier, avec ses pages) ; si la decoupe n'est pas sure, le fichier
+    // entier est range une fois et partage. Puis une insertion atomique par
+    // facture (doublons tranches en base).
     const ext = typeBloc === 'document' ? 'pdf' : (p.mime === 'image/png' ? 'png' : (p.mime === 'image/webp' ? 'webp' : 'jpg'));
-    const nomFic = nomPropre(String(p.nom || '').replace(/\.[a-z0-9]+$/i, '')) + '.' + ext;
-    const chemin = 'factures/mail/' + Date.now() + '_' + sha.slice(0, 8) + '_' + nomFic;
-    const up = await fetch(URL_SB + '/storage/v1/object/factures-fournisseurs/' + chemin.split('/').map(encodeURIComponent).join('/'), {
-      method: 'POST', headers: Object.assign({ 'Content-Type': ext === 'pdf' ? 'application/pdf' : 'image/' + (ext === 'jpg' ? 'jpeg' : ext), 'x-upsert': 'false' }, H), body: buf
-    });
-    if (!up.ok) throw erreurPassagere('Stockage du fichier impossible (' + up.status + ')');
+    const nomBase = nomPropre(String(p.nom || '').replace(/\.[a-z0-9]+$/i, ''));
+    const nomFic = nomBase + '.' + ext;
+    const racine = 'factures/mail/' + Date.now() + '_' + sha.slice(0, 8) + '_' + nomBase;
+    const chemin = racine + '.' + ext;
+    async function ranger(ch, contenu) {
+      const up = await fetch(URL_SB + '/storage/v1/object/factures-fournisseurs/' + ch.split('/').map(encodeURIComponent).join('/'), {
+        method: 'POST', headers: Object.assign({ 'Content-Type': ext === 'pdf' ? 'application/pdf' : 'image/' + (ext === 'jpg' ? 'jpeg' : ext), 'x-upsert': 'false' }, H), body: contenu
+      });
+      return up.ok ? 0 : up.status;
+    }
+    const morceaux = total > 1 ? await decouperPdf(buf, lecture.liste) : null;
+    if (!morceaux) {
+      const e0 = await ranger(chemin, buf);
+      if (e0) throw erreurPassagere('Stockage du fichier impossible (' + e0 + ')');
+    }
     let premiere = null, premiereTrier = false, nbNouvelles = 0, idDoublon = null;
     for (let g = 0; g < gardees.length; g++) {
-      const lu = gardees[g].lu;
+      const lu = gardees[g].lu, n = gardees[g].n;
       const aTrier = lu.destinataire_est_wallis !== 'oui';
-      const champs = champsDepuisLecture(lu, lecture.modele, 'mail:' + boite, { n: gardees[g].n, total: total });
-      const ins = await sb('rpc/fa_inserer_facture_mail', { method: 'POST', body: JSON.stringify({ p: Object.assign({}, champs, {
-        // L'empreinte du fichier ne va que sur la 1re facture (index unique) : les autres partagent le fichier
-        fichier_path: chemin, nom_fichier: p.nom || nomFic, fichier_sha256: nbNouvelles === 0 ? sha : null, boites_recues: [boite], mail_message_id: m.id,
-        date_reception: dateNC(Number(m.internalDate) || Date.now()), a_trier: aTrier,
-        a_trier_motif: aTrier ? 'Destinataire illisible sur la facture' : null, uploaded_by: 'mail:' + boite
-      }) }) });
-      if (!ins.ok || !ins.data || !ins.data.id) {
+      const champs = champsDepuisLecture(lu, lecture.modele, 'mail:' + boite, { n: n, total: total, decoupe: !!morceaux });
+      const cheminF = morceaux ? racine + '_f' + n + '.pdf' : chemin;
+      let echec = null;
+      if (morceaux) { const e1 = await ranger(cheminF, morceaux[n - 1]); if (e1) echec = 'Stockage du fichier impossible (' + e1 + ')'; }
+      let ins = null;
+      if (!echec) {
+        ins = await sb('rpc/fa_inserer_facture_mail', { method: 'POST', body: JSON.stringify({ p: Object.assign({}, champs, {
+          // L'empreinte du fichier RECU ne va que sur la 1re facture importee (index unique)
+          fichier_path: cheminF, nom_fichier: morceaux ? nomBase + '_' + n + 'sur' + total + '.pdf' : (p.nom || nomFic), fichier_sha256: nbNouvelles === 0 ? sha : null, boites_recues: [boite], mail_message_id: m.id,
+          date_reception: dateNC(Number(m.internalDate) || Date.now()), a_trier: aTrier,
+          a_trier_motif: aTrier ? 'Destinataire illisible sur la facture' : null, uploaded_by: 'mail:' + boite
+        }) }) });
+        if (!ins.ok || !ins.data || !ins.data.id) echec = 'Enregistrement impossible : ' + JSON.stringify(ins.data).slice(0, 160);
+      }
+      if (echec) {
+        if (morceaux) await supprimerFichier(cheminF);
         if (!nbNouvelles) {
-          await supprimerFichier(chemin);
-          throw erreurPassagere('Enregistrement impossible : ' + JSON.stringify(ins.data).slice(0, 160));
+          if (!morceaux) await supprimerFichier(chemin);
+          throw erreurPassagere(echec);
         }
-        // Fichier deja utilise par une facture importee : on garde ce qui est entre
-        st.erreurs++; st.derniereErreur = 'Facture ' + gardees[g].n + '/' + total + ' non enregistree';
+        // Des factures du meme fichier sont deja entrees : on garde ce qui est entre
+        st.erreurs++; st.derniereErreur = 'Facture ' + n + '/' + total + ' non enregistree';
         continue;
       }
-      if (ins.data.doublon) { st.doublons++; if (!idDoublon) idDoublon = ins.data.id; continue; }
+      if (ins.data.doublon) { if (morceaux) await supprimerFichier(cheminF); st.doublons++; if (!idDoublon) idDoublon = ins.data.id; continue; }
       nbNouvelles++; st.factures++;
       if (!premiere) { premiere = ins.data.id; premiereTrier = aTrier; }
     }
     if (!premiere) {
-      await supprimerFichier(chemin);
+      if (!morceaux) await supprimerFichier(chemin);
       await noterPiece(boite, m.id, p.partId, { sha256: sha, resultat: 'doublon_facture', facture_id: idDoublon });
       return;
     }

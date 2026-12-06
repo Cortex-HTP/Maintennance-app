@@ -187,7 +187,10 @@ function champsDepuisLecture(lu, modele, luPar, partie) {
   const lecture = Object.assign({}, lu, { modele: modele, lu_par: luPar });
   if (partie && partie.total > 1) {
     const pages = (Array.isArray(lu.pages) ? lu.pages : []).filter(function (p) { return Number.isInteger(p) && p > 0 && p < 1000; });
-    lecture.partie = { n: partie.n, total: partie.total, pages: pages };
+    // decoupe = true : la facture a SON fichier (ses pages seulement)
+    lecture.partie = { n: partie.n, total: partie.total, pages: pages, decoupe: !!partie.decoupe };
+    // La decoupe a ete tentee (reussie ou non) : l'APP Compta ne relance pas la relecture en boucle
+    lecture.decoupe_essayee = true;
   }
   return {
     ia_statut: 'ok',
@@ -205,4 +208,36 @@ function champsDepuisLecture(lu, modele, luPar, partie) {
   };
 }
 
-module.exports = { MODELE, SCHEMA, SCHEMA_DOC, preparerBloc, lireAvecClaude, champsDepuisLecture, dateOk, erreurLecture };
+// Decoupe d'un PDF a plusieurs factures : un PDF par facture, avec SES pages.
+// liste = factures lues (champ pages). Renvoie un tableau de Buffer (meme ordre)
+// ou null si la decoupe n'est pas sure (pas un PDF, pages absentes, hors
+// fichier ou partagees entre deux factures) : on garde alors le fichier entier.
+async function decouperPdf(buf, liste) {
+  try {
+    if (!Array.isArray(liste) || liste.length < 2 || buf.slice(0, 4).toString('latin1') !== '%PDF') return null;
+    const { PDFDocument } = require('pdf-lib');
+    const src = await PDFDocument.load(buf, { ignoreEncryption: true });
+    const nb = src.getPageCount(), vues = {};
+    const plans = [];
+    for (let i = 0; i < liste.length; i++) {
+      const pages = Array.isArray(liste[i].pages) ? liste[i].pages.slice() : [];
+      if (!pages.length) return null;
+      for (let k = 0; k < pages.length; k++) {
+        const p = pages[k];
+        if (!Number.isInteger(p) || p < 1 || p > nb || vues[p]) return null;
+        vues[p] = 1;
+      }
+      plans.push(pages.sort(function (a, b) { return a - b; }));
+    }
+    const sorties = [];
+    for (let i = 0; i < plans.length; i++) {
+      const out = await PDFDocument.create();
+      const copies = await out.copyPages(src, plans[i].map(function (p) { return p - 1; }));
+      copies.forEach(function (pg) { out.addPage(pg); });
+      sorties.push(Buffer.from(await out.save()));
+    }
+    return sorties;
+  } catch (e) { return null; }
+}
+
+module.exports = { MODELE, SCHEMA, SCHEMA_DOC, decouperPdf, preparerBloc, lireAvecClaude, champsDepuisLecture, dateOk, erreurLecture };

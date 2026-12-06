@@ -16,7 +16,7 @@
 //   SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY, ANTHROPIC_API_KEY
 // =====================================================================
 const { identiteAdmin, urlSupabase } = require('./_identite');
-const { preparerBloc, lireAvecClaude, champsDepuisLecture } = require('./_lecture_facture');
+const { preparerBloc, lireAvecClaude, champsDepuisLecture, decouperPdf } = require('./_lecture_facture');
 
 const DELAI_IA_MS = 50000; // Vercel coupe a 60 s : on abandonne avant pour pouvoir marquer « erreur »
 
@@ -46,9 +46,9 @@ function choisirPartie(liste, f) {
     const ref = normRef(f.reference);
     let k = ref ? liste.findIndex(function (x) { return normRef(x.numero_facture) === ref; }) : -1;
     if (k < 0) k = Math.min(Math.max(0, (avant.n || 1) - 1), liste.length - 1);
-    return { lu: liste[k], partie: { n: avant.n, total: avant.total }, nouvelles: false };
+    return { lu: liste[k], idx: k, partie: { n: avant.n, total: avant.total, decoupe: !!avant.decoupe }, nouvelles: false };
   }
-  return { lu: liste[0], partie: { n: 1, total: liste.length }, nouvelles: liste.length > 1 };
+  return { lu: liste[0], idx: 0, partie: { n: 1, total: liste.length }, nouvelles: liste.length > 1 };
 }
 
 module.exports = async function handler(req, res) {
@@ -119,27 +119,59 @@ module.exports = async function handler(req, res) {
     }
 
     const choix = choisirPartie(lecture.liste, f);
-    const champs = champsDepuisLecture(choix.lu, lecture.modele, qui.email, choix.partie);
+    const total = lecture.liste.length;
+    // Fichier a plusieurs factures : chaque facture recoit SON fichier (ses pages).
+    // Decoupe pas sure (pages absentes, pas un PDF) -> le fichier entier reste partage.
+    const aDecouper = total > 1 && !(choix.partie && choix.partie.decoupe);
+    const morceaux = aDecouper ? await decouperPdf(buf, lecture.liste) : null;
+    const racine = String(f.fichier_path).replace(/(_f\d+)?\.[a-z0-9]+$/i, '');
+    const nomBase = String(f.nom_fichier || 'facture').replace(/\.[a-z0-9]+$/i, '');
+    async function ranger(ch, contenu) {
+      const up = await fetch(URL_SB + '/storage/v1/object/factures-fournisseurs/' + ch.split('/').map(encodeURIComponent).join('/'), {
+        method: 'POST', headers: Object.assign({ 'Content-Type': 'application/pdf', 'x-upsert': 'true' }, H), body: contenu
+      });
+      return up.ok;
+    }
+    // Rang de chaque facture dans le fichier d'origine (pour nommer son fichier)
+    const rang = function (i) { return choix.nouvelles ? i + 1 : choix.partie.n; };
+    let decoupe = false;
+    const cheminMoi = racine + '_f' + rang(choix.idx) + '.pdf';
+    if (morceaux && cheminOk(cheminMoi) && await ranger(cheminMoi, morceaux[choix.idx])) decoupe = true;
+
+    const champs = champsDepuisLecture(choix.lu, lecture.modele, qui.email, Object.assign({}, choix.partie, { decoupe: decoupe || !!choix.partie.decoupe }));
+    if (decoupe) { champs.fichier_path = cheminMoi; champs.nom_fichier = nomBase + '_' + rang(choix.idx) + 'sur' + choix.partie.total + '.pdf'; }
     if (!(await patch(champs))) {
       await patch({ ia_statut: 'erreur' });
       return res.status(409).json({ error: 'Lecture faite mais non enregistree (facture comptabilisee entre-temps, ou champ refuse)' });
     }
     // 1re lecture d'un fichier a plusieurs factures : une ligne de plus par facture
-    // (meme fichier, sans empreinte : l'empreinte reste sur la 1re ligne)
+    // (sans empreinte : l'empreinte du fichier recu reste sur la 1re ligne)
     const ajoutees = [];
     if (choix.nouvelles) {
-      for (let i = 1; i < lecture.liste.length; i++) {
-        const c = champsDepuisLecture(lecture.liste[i], lecture.modele, qui.email, { n: i + 1, total: lecture.liste.length });
+      for (let i = 1; i < total; i++) {
+        const cheminI = racine + '_f' + (i + 1) + '.pdf';
+        const decI = decoupe && await ranger(cheminI, morceaux[i]);
+        const c = champsDepuisLecture(lecture.liste[i], lecture.modele, qui.email, { n: i + 1, total: total, decoupe: !!decI });
         const ins = await fetch(URL_SB + '/rest/v1/factures_compta', {
           method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json', Prefer: 'return=representation' }, H),
           body: JSON.stringify(Object.assign({}, c, {
-            statut: 'nouvelle', source: f.source || 'depot', fichier_path: f.fichier_path, nom_fichier: f.nom_fichier,
+            statut: 'nouvelle', source: f.source || 'depot',
+            // Decoupe ratee pour celle-ci : elle garde le fichier entier
+            fichier_path: decI ? cheminI : f.fichier_path, nom_fichier: decI ? nomBase + '_' + (i + 1) + 'sur' + total + '.pdf' : f.nom_fichier,
             date_reception: f.date_reception, uploaded_by: f.uploaded_by || qui.email,
             boites_recues: f.boites_recues || null, mail_message_id: f.mail_message_id || null
           }))
         });
         const rows2 = await ins.json().catch(function () { return []; });
         if (ins.ok && Array.isArray(rows2) && rows2[0]) ajoutees.push(rows2[0].id);
+      }
+    }
+    // Le fichier entier n'est efface que si plus aucune facture ne s'en sert
+    if (decoupe && cheminMoi !== f.fichier_path) {
+      const enc = await fetch(URL_SB + '/rest/v1/factures_compta?fichier_path=eq.' + encodeURIComponent(f.fichier_path) + '&select=id&limit=1', { headers: H });
+      const reste = enc.ok ? await enc.json().catch(function () { return [1]; }) : [1];
+      if (Array.isArray(reste) && !reste.length) {
+        await fetch(URL_SB + '/storage/v1/object/factures-fournisseurs/' + chemin, { method: 'DELETE', headers: H }).catch(function () {});
       }
     }
     return res.status(200).json({ ok: true, facture_id: id, lecture: champs.ia_lecture, champs: champs, nb_factures: lecture.liste.length, ajoutees: ajoutees });
