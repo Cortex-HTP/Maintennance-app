@@ -282,10 +282,11 @@ module.exports = async function handler(req, res) {
       // Depuis le dernier releve complet (2 jours de recouvrement), sinon depuis la date de reprise
       let apres = epochNC(b.depuis);
       if (b.dernier_scan_le) apres = Math.max(apres, Math.floor(new Date(b.dernier_scan_le).getTime() / 1000) - 2 * 86400);
-      const q = 'has:attachment -in:sent -in:drafts -in:chats after:' + apres;
+      // Spam inclus (une facture peut y tomber), corbeille exclue
+      const q = 'has:attachment -in:sent -in:drafts -in:chats -in:trash after:' + apres;
       let ids = [], jetonPage = '';
       do {
-        const r = await fetch(GMAIL + '/messages?maxResults=500&q=' + encodeURIComponent(q) + (jetonPage ? '&pageToken=' + jetonPage : ''), { headers: { Authorization: 'Bearer ' + jeton } });
+        const r = await fetch(GMAIL + '/messages?maxResults=500&includeSpamTrash=true&q=' + encodeURIComponent(q) + (jetonPage ? '&pageToken=' + jetonPage : ''), { headers: { Authorization: 'Bearer ' + jeton } });
         const d = await r.json().catch(function () { return {}; });
         if (!r.ok) throw new Error((d.error && d.error.message) || ('Gmail ' + r.status));
         (d.messages || []).forEach(function (x) { ids.push(x.id); });
