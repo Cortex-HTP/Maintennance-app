@@ -266,6 +266,7 @@
     //   "masquer-chiffres"  -> CA, marges, prix de vente masques ; pages de chiffres fermees
     //   "mes-demandes"      -> releve d'heures / conge / demande d'intervention depuis l'admin
     //   "fiche:<code>"      -> fiche Personnel au nom de laquelle partent ces demandes
+    //   "taches-perso"      -> Taches : ne voit que les siennes (pour lui ou creees par lui), rien du bureau
     var PAGES_CHIFFRES = ["prix-vente", "primes", "financement", "emprunts", "personnel", "facturation-ext"];
     function droitsCompte(pages) {
       var p = Array.isArray(pages) ? pages : [];
@@ -275,7 +276,7 @@
         if (k.indexOf("lecture:") === 0) lecture[k.slice(8)] = true;
         if (k.indexOf("fiche:") === 0) fiche = k.slice(6);
       });
-      return { lecture: lecture, inter: p.indexOf("inter:equipements") >= 0, masquerChiffres: p.indexOf("masquer-chiffres") >= 0, mesDemandes: p.indexOf("mes-demandes") >= 0, fiche: fiche };
+      return { lecture: lecture, inter: p.indexOf("inter:equipements") >= 0, masquerChiffres: p.indexOf("masquer-chiffres") >= 0, mesDemandes: p.indexOf("mes-demandes") >= 0, tachesPerso: p.indexOf("taches-perso") >= 0, fiche: fiche };
     }
     // Pagination PostgREST : recupere TOUTES les lignes par pages de 1000
     // (PostgREST plafonne chaque select a 1000 lignes, silencieusement).
@@ -15427,6 +15428,7 @@
           })();
         }
         function lancerIA() {
+          if (lectureSeuleCal) return; // Calendrier en « Voir » : simulation figee
           propsOpt.forEach(function(p) { p.decalSem = 0; });
           optimiserPool("standard", capStandard);
           optimiserPool("heliporte", capHeli);
@@ -15437,12 +15439,15 @@
           setSimMsg("Proposition IA appliquee (tolerance " + tolSemOpt + " sem) - ajuste ensuite les barres a la main.");
         }
         function reinitialiserSim() {
+          if (lectureSeuleCal) return; // Calendrier en « Voir » : simulation figee
           setSimDec({}); setSimSwap({}); setSimMsg("");
         }
         function ouvrirAjoutSim() {
+          if (lectureSeuleCal) return; // Calendrier en « Voir » : simulation figee
           setAjoutForm({ titre: "", fam: "standard", machines: 1, debut: yearOpt + "-02-01", fin: yearOpt + "-06-30" });
         }
         function enregistrerAjoutSim() {
+          if (lectureSeuleCal) return; // Calendrier en « Voir » : simulation figee
           var fA = ajoutForm;
           if (!fA.titre || !String(fA.titre).trim()) { alert("Donne un titre au chantier."); return; }
           if (!fA.debut || !fA.fin || String(fA.fin) < String(fA.debut)) { alert("Dates invalides : la fin doit etre apres le debut."); return; }
@@ -15454,6 +15459,7 @@
           setSimMsg("Chantier « " + String(fA.titre).trim() + " » ajoute a la simulation.");
         }
         function retirerAjoutSim(idSim) {
+          if (lectureSeuleCal) return; // Calendrier en « Voir » : simulation figee
           setSimAjouts(simAjouts.filter(function(sa) { return sa.ch.id !== idSim; }));
           setSimAffs(simAffs.filter(function(sa) { return String(sa.chId) !== String(idSim); }));
           setSimDec(function(prev) { var n = {}; Object.keys(prev).forEach(function(k) { if (k !== String(idSim)) n[k] = prev[k]; }); return n; });
@@ -15521,6 +15527,7 @@
           return nv;
         }
         function finDropMachine(ev, aff) {
+          if (lectureSeuleCal) { if (ev && ev.preventDefault) ev.preventDefault(); return; } // Calendrier en « Voir » : rien ne bouge
           var lanes = document.querySelectorAll("[data-sim-lane]");
           var cibleId = null;
           for (var iL = 0; iL < lanes.length; iL++) {
@@ -15562,6 +15569,7 @@
         // machine : cree une affectation SIMULEE aux dates du chantier (une
         // par periode de travail). Meme famille obligatoire.
         function deposerChantierSurMachine(ev, pP) {
+          if (lectureSeuleCal) { if (ev && ev.preventDefault) ev.preventDefault(); return; } // Calendrier en « Voir » : rien ne bouge
           var lanes = document.querySelectorAll("[data-sim-lane]");
           var cibleId = null;
           for (var iL = 0; iL < lanes.length; iL++) {
@@ -15587,11 +15595,13 @@
           setSimMsg(pP.ch.titre + " pose sur " + eqDst.Title + " (simulation) - clic droit sur la barre pour retirer.");
         }
         function retirerSimAff(idSa) {
+          if (lectureSeuleCal) return; // Calendrier en « Voir » : simulation figee
           setSimAffs(simAffs.filter(function(sa) { return sa.id !== idSa; }));
           setSimSwap(function(prev) { var n = {}; Object.keys(prev).forEach(function(k) { if (k !== String(idSa)) n[k] = prev[k]; }); return n; });
           setSimMsg("Affectation simulee retiree.");
         }
         function demarrerDragSim(e, pP, affSim) {
+          if (lectureSeuleCal) { if (e && e.preventDefault) e.preventDefault(); return; } // Calendrier en « Voir » : rien ne bouge
           if (e.button !== 0) return;
           e.preventDefault(); e.stopPropagation();
           var piste = e.currentTarget.parentElement;
@@ -15698,16 +15708,16 @@
               h("span", { style: { fontSize: 15, fontWeight: 700 } }, "Planification proposee " + yearOpt),
               h("div", { style: { marginLeft: "auto", display: "flex", alignItems: "center", gap: 10, fontSize: 12, fontWeight: 600, color: "#cbd5e1", flexWrap: "wrap" } },
                 "Tolerance IA :",
-                h("input", { type: "range", min: 0, max: 12, value: tolSemOpt, onChange: function(e) { setTolSemOpt(parseInt(e.target.value, 10) || 0); }, style: { width: 110 } }),
+                lectureSeuleCal ? null : h("input", { type: "range", min: 0, max: 12, value: tolSemOpt, onChange: function(e) { setTolSemOpt(parseInt(e.target.value, 10) || 0); }, style: { width: 110 } }),
                 h("b", { style: { color: "#a5b4fc", minWidth: 46 } }, tolSemOpt + " sem."),
-                h("button", { onClick: ouvrirAjoutSim, title: "Ajouter un chantier HYPOTHETIQUE a la simulation (rien en base)", style: { padding: "7px 14px", border: "1px solid rgba(34,197,94,0.45)", borderRadius: 8, background: "rgba(34,197,94,0.12)", color: "#86efac", cursor: "pointer", fontSize: 12, fontWeight: 700 } }, "+ Ajouter un chantier"),
-                h("button", { onClick: lancerIA, style: { padding: "7px 14px", border: "none", borderRadius: 8, background: "linear-gradient(135deg, #6366f1 0%, #818cf8 100%)", color: "white", cursor: "pointer", fontSize: 12, fontWeight: 700 } }, "Caler automatiquement (IA)"),
+                lectureSeuleCal ? null : h("button", { onClick: ouvrirAjoutSim, title: "Ajouter un chantier HYPOTHETIQUE a la simulation (rien en base)", style: { padding: "7px 14px", border: "1px solid rgba(34,197,94,0.45)", borderRadius: 8, background: "rgba(34,197,94,0.12)", color: "#86efac", cursor: "pointer", fontSize: 12, fontWeight: 700 } }, "+ Ajouter un chantier"),
+                lectureSeuleCal ? null : h("button", { onClick: lancerIA, style: { padding: "7px 14px", border: "none", borderRadius: 8, background: "linear-gradient(135deg, #6366f1 0%, #818cf8 100%)", color: "white", cursor: "pointer", fontSize: 12, fontWeight: 700 } }, "Caler automatiquement (IA)"),
                 !lectureSeuleCal && (Object.keys(simDec).length || Object.keys(simSwap).length || simAjouts.length || simAffs.length) ? h("button", {
                   onClick: appliquerSimulation,
                   title: "Ecrit la simulation dans le planning REEL : chantiers decales (dates + bandes machines), machines echangees, affectations posees, chantiers simules crees en A venir. Confirmation detaillee avant toute ecriture.",
                   style: { padding: "7px 14px", border: "none", borderRadius: 8, background: "linear-gradient(135deg, #059669 0%, #10b981 100%)", color: "white", cursor: "pointer", fontSize: 12, fontWeight: 700 }
                 }, "Appliquer au planning reel") : null,
-                h("button", { onClick: reinitialiserSim, style: { padding: "7px 14px", border: "1px solid rgba(255,255,255,0.14)", borderRadius: 8, background: "rgba(255,255,255,0.06)", color: "#e4e4e7", cursor: "pointer", fontSize: 12, fontWeight: 700 } }, "Reinitialiser")
+                lectureSeuleCal ? null : h("button", { onClick: reinitialiserSim, style: { padding: "7px 14px", border: "1px solid rgba(255,255,255,0.14)", borderRadius: 8, background: "rgba(255,255,255,0.06)", color: "#e4e4e7", cursor: "pointer", fontSize: 12, fontWeight: 700 } }, "Reinitialiser")
               )
             ),
             h("div", { style: { fontSize: 11.5, color: "#a1a1aa", marginBottom: 12 } },
@@ -15738,7 +15748,7 @@
                   pR.pool === "heliporte" ? h("span", { style: { fontSize: 9, color: "#67e8f9", border: "1px solid rgba(34,211,238,0.5)", borderRadius: 999, padding: "1px 7px", fontWeight: 800, marginLeft: 6, verticalAlign: 1 } }, "HELIPORTE") : null,
                   pR.pool === "carotte" ? h("span", { style: { fontSize: 9, color: "#f9a8d4", border: "1px solid rgba(244,114,182,0.5)", borderRadius: 999, padding: "1px 7px", fontWeight: 800, marginLeft: 6, verticalAlign: 1 } }, "CAROTTE") : null,
                   pR.simu ? h("span", { style: { fontSize: 9, color: "#fde68a", border: "1px solid rgba(245,158,11,0.5)", borderRadius: 999, padding: "1px 7px", fontWeight: 800, marginLeft: 6, verticalAlign: 1 } }, "SIMULATION") : null,
-                  pR.simu ? h("button", { onClick: function() { retirerAjoutSim(pR.ch.id); }, title: "Retirer ce chantier de la simulation", style: { marginLeft: 6, width: 16, height: 16, border: "none", borderRadius: 8, background: "rgba(244,63,94,0.25)", color: "#fda4af", cursor: "pointer", fontSize: 10, fontWeight: 800, padding: 0, verticalAlign: 1 } }, "X") : null,
+                  pR.simu && !lectureSeuleCal ? h("button", { onClick: function() { retirerAjoutSim(pR.ch.id); }, title: "Retirer ce chantier de la simulation", style: { marginLeft: 6, width: 16, height: 16, border: "none", borderRadius: 8, background: "rgba(244,63,94,0.25)", color: "#fda4af", cursor: "pointer", fontSize: 10, fontWeight: 800, padding: 0, verticalAlign: 1 } }, "X") : null,
                   !pR.mobile ? h("span", { style: { fontSize: 9, color: "#fbbf24", border: "1px solid rgba(245,158,11,0.5)", borderRadius: 999, padding: "1px 7px", fontWeight: 800, marginLeft: 6, verticalAlign: 1 } }, "DEBUT " + anDebR) : null,
                   h("span", { style: { fontSize: 10, color: "#71717a", fontWeight: 600, display: "block" } }, (pR.ch.client || "client ?") + " - " + pR.machines + " machine" + (pR.machines > 1 ? "s" : "") + (pR.segs.length > 1 ? " - " + pR.segs.length + " periodes" : ""))
                 ),
@@ -16521,6 +16531,7 @@
           }
           function onSwimlaneDragOver(e) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; }
           function onSwimlaneDrop(e, chantierId) {
+            if (lectureSeuleCal) { if (e && e.preventDefault) e.preventDefault(); return; } // Calendrier en « Voir » : rien ne bouge
             e.preventDefault();
             var eqId = e.dataTransfer.getData("text/x-engin-id");
             if (!eqId || !addCE) return;
@@ -16737,7 +16748,7 @@
                                         },
                                         onContextMenu: function(e) {
                                           e.preventDefault();
-                                          if (confirm("Retirer " + eq.Title + " du chantier " + ch.titre + " ?")) deleteCE(a.id);
+                                          if (!lectureSeuleCal && confirm("Retirer " + eq.Title + " du chantier " + ch.titre + " ?")) deleteCE(a.id);
                                         },
                                         // Double-clic = edition precise (toujours accessible, meme
                                         // quand la bande est trop courte pour afficher le crayon)
@@ -16763,7 +16774,7 @@
                                         // Bouton supprimer (entre nom et poignee droite)
                                         h("button", {
                                           onMouseDown: function(e) { e.stopPropagation(); },
-                                          onClick: function(e) { e.stopPropagation(); if (confirm("Retirer " + eq.Title + " du chantier " + ch.titre + " ?")) deleteCE(a.id); },
+                                          onClick: function(e) { e.stopPropagation(); if (!lectureSeuleCal && confirm("Retirer " + eq.Title + " du chantier " + ch.titre + " ?")) deleteCE(a.id); },
                                           title: "Retirer cette affectation",
                                           style: { position: "absolute", right: 18, top: "50%", transform: "translateY(-50%)", width: 16, height: 16, border: "none", borderRadius: 8, background: "rgba(0,0,0,0.35)", color: "white", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", padding: 0, zIndex: 5 }
                                         }, h(Icon, { name: "x", size: 10, color: "white" })),
@@ -27393,12 +27404,12 @@
       // ── Droits fins (cles speciales, voir droitsCompte) ──
       // Pages qui acceptent « Voir » : l'ecran sait masquer ses boutons d'edition
       var PAGES_MODE_VOIR = ["statistiques", "equipements", "carburant", "planning", "avancement", "planning-employes", "soumissions"];
-      var estCleDroitFin = function(k) { k = String(k || ""); return k === "coffre-rh-complet" || k === "masquer-chiffres" || k === "mes-demandes" || k.indexOf("fiche:") === 0 || k.indexOf("lecture:") === 0 || k.indexOf("inter:") === 0; };
+      var estCleDroitFin = function(k) { k = String(k || ""); return k === "coffre-rh-complet" || k === "masquer-chiffres" || k === "mes-demandes" || k === "taches-perso" || k.indexOf("fiche:") === 0 || k.indexOf("lecture:") === 0 || k.indexOf("inter:") === 0; };
       // Role « Chef de chantier » : tout voir du terrain, toucher seulement a sa
       // journee, aux interventions + compteurs et au carburant, sans les chiffres
       var PRESET_CHEF_CHANTIER = ["accueil", "statistiques", "lecture:statistiques", "planning", "lecture:planning", "avancement", "lecture:avancement", "planning-employes", "lecture:planning-employes",
         "soumissions", "lecture:soumissions", "soumissions_releves", "soumissions_conges", "soumissions_commandes", "soumissions_interventions", "soumissions_rapports",
-        "equipements", "inter:equipements", "carburant", "masquer-chiffres", "mes-demandes"];
+        "equipements", "inter:equipements", "carburant", "masquer-chiffres", "mes-demandes", "taches-perso"];
       var modePage = function(pages, key) {
         pages = pages || [];
         if (pages.indexOf(key) < 0) return "non";
@@ -27570,6 +27581,28 @@
                   h("div", { style: { fontSize: 11, color: "#a1a1aa", marginTop: 3, lineHeight: 1.45 } },
                     voit ? "Cet utilisateur voit les montants sur les pages cochees ci-dessous."
                          : "Montants masques partout (Accueil, Avancement, Calendrier, Soumissions) et pages de chiffres fermees (Prix de vente, Primes, Financement, Emprunts, Personnel, Facturation).")
+                )
+              );
+            }()) : null,
+            // Droit individuel : voir les taches du bureau. Decoche = cle "taches-perso" :
+            // il ne voit que ses taches (pour lui ou creees par lui).
+            f.role !== "Administrateur" ? (function() {
+              var voitTout = (f.pagesAutorisees || []).indexOf("taches-perso") < 0;
+              return h("div", {
+                onClick: function() {
+                  var cur = (f.pagesAutorisees || []).slice();
+                  if (voitTout) cur.push("taches-perso"); else cur = cur.filter(function(k) { return k !== "taches-perso"; });
+                  upd("pagesAutorisees", cur);
+                },
+                style: { display: "flex", alignItems: "flex-start", gap: 10, cursor: "pointer", userSelect: "none", padding: "12px 14px", borderRadius: 10, marginBottom: 12, background: voitTout ? "rgba(45,212,191,0.08)" : "rgba(255,255,255,0.03)", border: "1px solid " + (voitTout ? "rgba(45,212,191,0.35)" : "rgba(255,255,255,0.08)") }
+              },
+                h("div", { style: { width: 18, height: 18, marginTop: 1, flexShrink: 0, borderRadius: 5, background: voitTout ? "#2dd4bf" : "transparent", border: "2px solid " + (voitTout ? "#2dd4bf" : "#52525b"), display: "flex", alignItems: "center", justifyContent: "center" } },
+                  voitTout ? h(Icon, { name: "check", size: 12, color: "#0f1f1c" }) : null),
+                h("div", null,
+                  h("div", { style: { fontSize: 13, fontWeight: 700, color: voitTout ? "#5eead4" : "#d4d4d8" } }, "Voir les taches du reste du bureau"),
+                  h("div", { style: { fontSize: 11, color: "#a1a1aa", marginTop: 3, lineHeight: 1.45 } },
+                    voitTout ? "Cet utilisateur voit toutes les taches (les siennes, celles des autres et celles du bureau)."
+                             : "Il ne voit que SES taches : celles qu'on lui confie et celles qu'il cree. Rien de ce que le reste du bureau doit faire.")
                 )
               );
             }()) : null,
@@ -27768,7 +27801,8 @@
                             return [
                               nbLecture ? pastille(nbLecture + " en lecture", ["rgba(56,189,248,0.12)", "#7dd3fc", "rgba(56,189,248,0.3)"], "Pages en lecture seule : " + Object.keys(dr.lecture).join(", ")) : null,
                               dr.masquerChiffres ? pastille("Sans chiffres", ["rgba(245,158,11,0.12)", "#fcd34d", "rgba(245,158,11,0.3)"], "Chiffre d'affaires, marges et prix de vente masques") : null,
-                              dr.mesDemandes ? pastille("Mes demandes", ["rgba(16,185,129,0.12)", "#6ee7b7", "rgba(16,185,129,0.3)"], "Releves d'heures, conges, demandes d'intervention depuis l'admin") : null
+                              dr.mesDemandes ? pastille("Mes demandes", ["rgba(16,185,129,0.12)", "#6ee7b7", "rgba(16,185,129,0.3)"], "Releves d'heures, conges, demandes d'intervention depuis l'admin") : null,
+                              dr.tachesPerso ? pastille("Ses taches seulement", ["rgba(45,212,191,0.12)", "#5eead4", "rgba(45,212,191,0.3)"], "Taches : ne voit que les siennes, pas celles du reste du bureau") : null
                             ];
                           })()
                         ),
@@ -44360,10 +44394,10 @@
         h("div", { className: "tk-outils" },
           h("div", { className: "tk-seg" },
             h("button", { type: "button", className: filtrePour === "moi" ? "actif" : "", onClick: function() { setFiltrePour("moi"); } }, h(Icon, { name: "user", size: 14 }), "Mes tâches"),
-            h("button", { type: "button", className: filtrePour === "bureau" ? "actif" : "", title: "Tâches pour tout le bureau : une seule par tâche, avec qui s'en occupe", onClick: function() { setFiltrePour("bureau"); } }, h(Icon, { name: "hand", size: 14 }), "Bureau",
+            ctx.tachesPerso ? null : h("button", { type: "button", className: filtrePour === "bureau" ? "actif" : "", title: "Tâches pour tout le bureau : une seule par tâche, avec qui s'en occupe", onClick: function() { setFiltrePour("bureau"); } }, h(Icon, { name: "hand", size: 14 }), "Bureau",
               nAPrendre ? h("span", { title: nAPrendre + " à prendre", style: { marginLeft: 4, background: "#2dd4bf", color: "#14131c", fontSize: 10.5, fontWeight: 800, padding: "1px 6px", borderRadius: 999 } }, nAPrendre) : null),
-            h("button", { type: "button", className: filtrePour === "tous" ? "actif" : "", onClick: function() { setFiltrePour("tous"); } }, h(Icon, { name: "users", size: 14 }), "Tout le monde")),
-          h("div", { className: "tk-gens" }, gens.map(function(g) {
+            h("button", { type: "button", className: filtrePour === "tous" ? "actif" : "", onClick: function() { setFiltrePour("tous"); } }, h(Icon, { name: "users", size: 14 }), ctx.tachesPerso ? "Aussi celles que j'ai confiées" : "Tout le monde")),
+          ctx.tachesPerso ? null : h("div", { className: "tk-gens" }, gens.map(function(g) {
             return h("button", { key: g.email, type: "button", className: filtrePour === g.email ? "actif" : "", title: "Tâches de " + g.nom, onClick: function() { setFiltrePour(filtrePour === g.email ? "tous" : g.email); } }, h(TkAvatar, { p: g, taille: "sm" }));
           })),
           vue === "liste" && !filtreStat ? h("div", { className: "tk-seg" }, [["a_faire", "À faire"], ["faites", "Faites"], ["toutes", "Toutes"]].map(function(x) {
@@ -44507,7 +44541,7 @@
       var kpis = [
         { ic: "circle-check", lab: "Faites cette semaine", val: String(faitesSem), d: faitesSem >= faitesPrec ? "+" + (faitesSem - faitesPrec) + " vs sem. dernière" : (faitesSem - faitesPrec) + " vs sem. dernière", ton: faitesSem >= faitesPrec ? "bon" : "neutre", sp: semaines },
         { ic: "alarm-clock", lab: "Mes tâches en retard", val: String(retard.length), d: retard.length ? "à rattraper" : "rien en retard", ton: retard.length ? "mauvais" : "bon" },
-        { ic: "users", lab: "Ouvertes dans l'équipe", val: String(ouvertesEq.length), d: retardEq ? retardEq + " en retard" : "aucune en retard", ton: retardEq ? "mauvais" : "neutre" },
+        ctx.tachesPerso ? { ic: "list-todo", lab: "Mes tâches ouvertes", val: String(mes.length), d: "toutes échéances", ton: "neutre", page: "taches" } : { ic: "users", lab: "Ouvertes dans l'équipe", val: String(ouvertesEq.length), d: retardEq ? retardEq + " en retard" : "aucune en retard", ton: retardEq ? "mauvais" : "neutre" },
         accesInter ? { ic: "wrench", lab: "Interventions ouvertes", val: String(interOuvertes), d: "maintenance", ton: "neutre", page: "interventions" } : { ic: "list-todo", lab: "Mes tâches ouvertes", val: String(mes.length), d: "toutes échéances", ton: "neutre", page: "taches" }
       ];
       // 7 derniers jours
@@ -44556,7 +44590,10 @@
         if (!row) return true;
         var fiche = (ctx.dbAppUsers || []).filter(function(u) { return String(u.email || "").toLowerCase() === moi; })[0];
         var cle = "u:" + (fiche ? fiche.id : moi);
-        try { var l = JSON.parse(row.valeur || "[]"); return Array.isArray(l) && l.indexOf(cle) >= 0; } catch (e) { return false; }
+        // Bureau OU non productif (chef de chantier...) : boite personnelle
+        var rowNP = (ctx.parametres || []).filter(function(p) { return p && p.categorie === "emails_non_productif"; })[0];
+        var dans = function(r) { if (!r) return false; try { var l = JSON.parse(r.valeur || "[]"); return Array.isArray(l) && l.indexOf(cle) >= 0; } catch (e) { return false; } };
+        return dans(row) || dans(rowNP);
       })();
       var ong = function(v, lib, n) { return h("button", { key: v, type: "button", className: onglet === v ? "actif" : "", onClick: function() { setOnglet(v); } }, lib, " ", h("span", { className: "cpt" }, n)); };
 
@@ -44569,7 +44606,7 @@
             h("p", { className: "resume" }, phrase),
             h("div", { className: "tk-puces" },
               h("button", { type: "button", className: "tk-puce", onClick: function() { aller("taches"); } }, h(Icon, { name: "list-todo", size: 14, color: "#f5a524" }), "Toutes mes tâches"),
-              h("button", { type: "button", className: "tk-puce", onClick: function() { aller("taches", { pour: "tous" }); } }, h(Icon, { name: "users", size: 14, color: "#f5a524" }), "Les tâches de l'équipe"),
+              ctx.tachesPerso ? null : h("button", { type: "button", className: "tk-puce", onClick: function() { aller("taches", { pour: "tous" }); } }, h(Icon, { name: "users", size: 14, color: "#f5a524" }), "Les tâches de l'équipe"),
               aBoiteMail ? h("button", { type: "button", className: "tk-puce", onClick: function() { var c = document.getElementById("tk-carte-mails"); if (c) c.scrollIntoView({ behavior: "smooth", block: "start" }); } }, h(Icon, { name: "inbox", size: 14, color: "#f5a524" }), "Mes emails") : null)),
           h("div", { className: "tk-anneau-bloc" }, h(TkAnneau, { pct: pct }), h("div", { style: { textAlign: "center", fontSize: 12, color: "#cdd1db", marginTop: 6, fontWeight: 600 } }, faitesAuj.length + " faite" + (faitesAuj.length > 1 ? "s" : "") + " sur " + total))),
         h("div", { className: "tk-grille", style: aBoiteMail ? undefined : { gridTemplateColumns: "minmax(0,1fr)" } },
@@ -44579,13 +44616,13 @@
             visibles.length ? (toutAF ? visibles : visibles.slice(0, 10)).map(function(x) { return x.type === "tache" ? fiTache(x.t) : fiSignal(x.s); })
               : h("div", { className: "tk-vide" }, h("div", { style: { marginBottom: 8 } }, h(Icon, { name: "party-popper", size: 30, color: "#34d399" })), "Rien à faire ici. Tout est à jour."),
             visibles.length > 10 ? h("button", { type: "button", className: "tk-lien", style: { margin: "4px 0 0 8px" }, onClick: function() { setToutAF(!toutAF); } }, toutAF ? "Réduire" : "Voir les " + (visibles.length - 10) + " autres", h(Icon, { name: toutAF ? "chevron-up" : "chevron-down", size: 14, color: "#fcd34d" })) : null,
-            aPrendre.length ? h("button", { type: "button", className: "tk-lien", style: { margin: "6px 0 0 8px", color: "#5eead4" }, onClick: function() { aller("taches", { pour: "bureau" }); } }, h(Icon, { name: "hand", size: 14, color: "#5eead4" }), tkPl(aPrendre.length, "tâche du bureau attend quelqu'un", "tâches du bureau attendent quelqu'un") + " : voir", h(Icon, { name: "arrow-right", size: 14, color: "#5eead4" })) : null),
+            aPrendre.length && !ctx.tachesPerso ? h("button", { type: "button", className: "tk-lien", style: { margin: "6px 0 0 8px", color: "#5eead4" }, onClick: function() { aller("taches", { pour: "bureau" }); } }, h(Icon, { name: "hand", size: 14, color: "#5eead4" }), tkPl(aPrendre.length, "tâche du bureau attend quelqu'un", "tâches du bureau attendent quelqu'un") + " : voir", h(Icon, { name: "arrow-right", size: 14, color: "#5eead4" })) : null),
             h(TkSaisie, { compact: true, opts: A.opts, placeholder: "Ajouter pour moi... ex. : rappeler le garage demain 9h", onCreer: function(r) { A.creer(r, { pour: moi }); } }),
             h("div", { style: { display: "flex", justifyContent: "flex-end", marginTop: 8 } }, h("button", { type: "button", className: "tk-lien", onClick: function() { aller("taches"); } }, "Toutes mes tâches", h(Icon, { name: "arrow-right", size: 14, color: "#fcd34d" })))),
           aBoiteMail ? h(TkCarteEmails, { A: A }) : null,
           aBoiteMail ? h("div", { className: "tk-col-agenda" }, h(TkCarteAgenda, { A: A })) : null),
-        h("div", { className: "tk-bas" },
-            h("section", { className: "tk-carte" },
+        h("div", { className: "tk-bas", style: ctx.tachesPerso ? { gridTemplateColumns: "repeat(2,minmax(0,1fr))" } : undefined },
+            ctx.tachesPerso ? null : h("section", { className: "tk-carte" },
               h("div", { className: "tk-c-tete" }, h("h2", null, h(Icon, { name: "users", size: 18, color: "#f5a524" }), "Charge de l'équipe"), h("span", { className: "n" }, "tâches ouvertes")),
               h("div", { className: "tk-legende" }, h("span", null, h("i", { style: { background: TK_COUL_CHARGE.r } }), "En retard"), h("span", null, h("i", { style: { background: TK_COUL_CHARGE.s } }), "7 prochains jours"), h("span", null, h("i", { style: { background: TK_COUL_CHARGE.p } }), "Plus tard / sans date")),
               charge.map(function(l) {
@@ -45148,6 +45185,14 @@
       // personnelle dans l'app. null = pas encore choisi.
       var rowBureau = (ctx.parametres || []).filter(function(p) { return p && p.categorie === "emails_bureau"; })[0] || null;
       var membresBureau = (function() { if (!rowBureau) return null; try { var l = JSON.parse(rowBureau.valeur || "[]"); return Array.isArray(l) ? l : []; } catch (e) { return []; } })();
+      // Non productifs (chef de chantier, mecaniciens...) : boite mail personnelle
+      // comme le bureau, mais memes regles que le chef de chantier = ne voient que
+      // LEURS taches (parametres "emails_non_productif" = cles u:<id>). Une
+      // personne est soit bureau, soit non productif.
+      var rowNP = (ctx.parametres || []).filter(function(p) { return p && p.categorie === "emails_non_productif"; })[0] || null;
+      var membresNP = (function() { if (!rowNP) return []; try { var l = JSON.parse(rowNP.valeur || "[]"); return Array.isArray(l) ? l : []; } catch (e) { return []; } })();
+      var _cnp = useState(false); var choixNP = _cnp[0], setChoixNP = _cnp[1];
+      var ecrireListe = function(row, cat, l) { var v = JSON.stringify(l); return (row ? ctx.updateParametre(row.id, { valeur: v }) : ctx.addParametre(cat, v, 0)).catch(function() {}); };
       var _ch = useState(false); var choixOuvert = _ch[0], setChoixOuvert = _ch[1];
       var comptes = useMemo(function() {
         var out = [], vus = {};
@@ -45160,19 +45205,25 @@
       }, [ctx.dbAppUsers, moi]);
       var basculerMembre = function(cle) {
         var l = (membresBureau || []).slice(), i = l.indexOf(cle);
-        if (i >= 0) l.splice(i, 1); else l.push(cle);
-        var v = JSON.stringify(l);
-        (rowBureau ? ctx.updateParametre(rowBureau.id, { valeur: v }) : ctx.addParametre("emails_bureau", v, 0)).catch(function() {});
+        if (i >= 0) l.splice(i, 1); else { l.push(cle); if (membresNP.indexOf(cle) >= 0) ecrireListe(rowNP, "emails_non_productif", membresNP.filter(function(k) { return k !== cle; })); }
+        ecrireListe(rowBureau, "emails_bureau", l);
+      };
+      var basculerNP = function(cle) {
+        var l = membresNP.slice(), i = l.indexOf(cle);
+        if (i >= 0) l.splice(i, 1); else { l.push(cle); if (membresBureau && membresBureau.indexOf(cle) >= 0) ecrireListe(rowBureau, "emails_bureau", membresBureau.filter(function(k) { return k !== cle; })); }
+        ecrireListe(rowNP, "emails_non_productif", l);
       };
       var gens = useMemo(function() {
         var out = comptes.filter(function(c) { return membresBureau && membresBureau.indexOf(c.cle) >= 0; });
+        comptes.filter(function(c) { return membresNP.indexOf(c.cle) >= 0 && !(membresBureau && membresBureau.indexOf(c.cle) >= 0); })
+          .forEach(function(c) { out.push(Object.assign({}, c, { type: "Non productif" })); });
         // Machines : celles que les employes choisissent dans l'APP Employes
         // (engins de type sondeuse) ; leurs equipes lisent la boite de la machine
         (ctx.equipements || []).filter(function(e) { return e && e.Categorie === "Engin" && /sondeuse/i.test(e.Type || ""); })
           .sort(function(a, b) { return String(a.Title || a.Nom).localeCompare(String(b.Title || b.Nom)); })
           .forEach(function(e) { out.push({ cle: "m:" + e.Id, nom: e.Title || e.Nom || "Machine", role: (e.Type || "Sondeuse") + (e.Localisation ? " · " + e.Localisation : ""), type: "Machine", defaut: "" }); });
         return out;
-      }, [comptes, ctx.equipements, rowBureau ? rowBureau.valeur : ""]);
+      }, [comptes, ctx.equipements, rowBureau ? rowBureau.valeur : "", rowNP ? rowNP.valeur : ""]);
       var adresse = function(g) { return (corr && corr[g.cle]) || g.defaut; };
       var tester = function(cle, a) {
         if (!domaineOk(a)) { setStatuts(function(p) { var n = Object.assign({}, p); n[cle] = a ? "hors" : "manquante"; return n; }); return Promise.resolve(); }
@@ -45236,7 +45287,8 @@
           h("div", { style: { display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" } },
             h("span", { className: "tk-chip", style: { color: "#86efac", padding: "4px 10px" } }, nOk + " boîtes reliées"),
             nA ? h("span", { className: "tk-chip", style: { color: "#fde68a", padding: "4px 10px" } }, nA + " à compléter ou vérifier") : null,
-            h("button", { type: "button", className: "tk-btn-sec", style: { marginLeft: "auto" }, onClick: function() { setChoixOuvert(!choixOuvert); } }, h(Icon, { name: "users", size: 14 }), "Choisir les personnes du bureau" + (membresBureau ? " (" + membresBureau.length + ")" : ""))),
+            h("button", { type: "button", className: "tk-btn-sec", style: { marginLeft: "auto" }, onClick: function() { setChoixOuvert(!choixOuvert); } }, h(Icon, { name: "users", size: 14 }), "Choisir les personnes du bureau" + (membresBureau ? " (" + membresBureau.length + ")" : "")),
+            h("button", { type: "button", className: "tk-btn-sec", onClick: function() { setChoixNP(!choixNP); } }, h(Icon, { name: "hammer", size: 14 }), "Choisir les non productifs" + (membresNP.length ? " (" + membresNP.length + ")" : ""))),
           (choixOuvert || membresBureau === null) ? h("div", { style: { padding: 12, borderRadius: 14, background: "rgba(10,12,22,.4)", border: "1px solid rgba(245,165,36,.35)", marginBottom: 14 } },
             h("div", { style: { fontSize: 13.5, fontWeight: 700, marginBottom: 4 } }, "Qui fait partie du bureau ?"),
             h("div", { style: { fontSize: 12, color: "#969db1", marginBottom: 10, lineHeight: 1.5 } }, "Coche les directeurs et le personnel du bureau : eux seuls ont une boîte mail personnelle dans l'app (Mon tableau de bord). Les autres comptes n'en ont pas."),
@@ -45246,10 +45298,19 @@
                 h("span", { className: "tk-av", style: { width: 22, height: 22, fontSize: 9, background: tkCouleur(c.cle) } }, tkInitiales(c.nom)), c.nom, on ? h(Icon, { name: "check", size: 13, color: "#34d399" }) : null);
             })),
             h("div", { style: { display: "flex", justifyContent: "flex-end", marginTop: 10 } }, h("button", { type: "button", className: "tk-btn-prim", onClick: function() { setChoixOuvert(false); } }, h(Icon, { name: "check", size: 14, color: "#241505" }), "Terminé"))) : null,
+          choixNP ? h("div", { style: { padding: 12, borderRadius: 14, background: "rgba(10,12,22,.4)", border: "1px solid rgba(45,212,191,.35)", marginBottom: 14 } },
+            h("div", { style: { fontSize: 13.5, fontWeight: 700, marginBottom: 4 } }, "Qui est non productif ?"),
+            h("div", { style: { fontSize: 12, color: "#969db1", marginBottom: 10, lineHeight: 1.5 } }, "Chef de chantier, mécaniciens... : ils ont leur boîte mail dans Mon tableau de bord, comme le bureau, sans faire partie du bureau. Mêmes règles que le chef de chantier : ils ne voient que LEURS tâches, rien de ce que le bureau doit faire."),
+            h("div", { style: { display: "flex", flexWrap: "wrap", gap: 6 } }, comptes.filter(function(c) { return c.role !== "Administrateur"; }).map(function(c) {
+              var on = membresNP.indexOf(c.cle) >= 0;
+              return h("button", { key: c.cle, type: "button", title: c.email, onClick: function() { basculerNP(c.cle); }, style: { display: "inline-flex", alignItems: "center", gap: 7, padding: "5px 11px 5px 5px", borderRadius: 999, border: "1px solid " + (on ? "#2dd4bf" : "rgba(255,255,255,.13)"), background: on ? "rgba(45,212,191,.14)" : "rgba(255,255,255,.03)", color: on ? "#f5f4f0" : "#cdd1db", fontSize: 12.5, fontWeight: 650, cursor: "pointer", fontFamily: "inherit" } },
+                h("span", { className: "tk-av", style: { width: 22, height: 22, fontSize: 9, background: tkCouleur(c.cle) } }, tkInitiales(c.nom)), c.nom, on ? h(Icon, { name: "check", size: 13, color: "#2dd4bf" }) : null);
+            })),
+            h("div", { style: { display: "flex", justifyContent: "flex-end", marginTop: 10 } }, h("button", { type: "button", className: "tk-btn-prim", onClick: function() { setChoixNP(false); } }, h(Icon, { name: "check", size: 14, color: "#241505" }), "Terminé"))) : null,
           membresBureau && membresBureau.length === 0 && !choixOuvert ? h("div", { className: "tk-astuce", style: { margin: "0 2px 10px" } }, h(Icon, { name: "info", size: 13 }), "Aucune personne du bureau choisie : clique « Choisir les personnes du bureau ».") : null,
           corr === null ? h("div", { className: "tk-vide" }, "Chargement...") : gens.map(function(g, gi) {
             var val = saisies[g.cle] !== undefined ? saisies[g.cle] : adresse(g);
-            var titreGroupe = (gi === 0 || gens[gi - 1].type !== g.type) ? h("div", { key: "g-" + g.type, style: { display: "flex", alignItems: "center", gap: 8, margin: gi === 0 ? "4px 0 4px" : "16px 0 4px", fontSize: 11.5, fontWeight: 800, textTransform: "uppercase", letterSpacing: ".8px", color: g.type === "Machine" ? "#7dd3fc" : "#fde7b8" } }, h(Icon, { name: g.type === "Machine" ? "hard-hat" : "briefcase", size: 14 }), g.type === "Machine" ? "Machines · lues par leur équipe dans l'APP Employés" : "Bureau · boîte personnelle") : null;
+            var titreGroupe = (gi === 0 || gens[gi - 1].type !== g.type) ? h("div", { key: "g-" + g.type, style: { display: "flex", alignItems: "center", gap: 8, margin: gi === 0 ? "4px 0 4px" : "16px 0 4px", fontSize: 11.5, fontWeight: 800, textTransform: "uppercase", letterSpacing: ".8px", color: g.type === "Machine" ? "#7dd3fc" : (g.type === "Non productif" ? "#5eead4" : "#fde7b8") } }, h(Icon, { name: g.type === "Machine" ? "hard-hat" : (g.type === "Non productif" ? "hammer" : "briefcase"), size: 14 }), g.type === "Machine" ? "Machines · lues par leur équipe dans l'APP Employés" : (g.type === "Non productif" ? "Non productif · boîte personnelle, ne voient que leurs tâches" : "Bureau · boîte personnelle")) : null;
             return [titreGroupe, h("div", { key: g.cle, style: { display: "grid", gridTemplateColumns: "30px minmax(0,1.1fr) minmax(0,1.4fr) auto", gap: 10, alignItems: "center", padding: "8px 4px", borderBottom: "1px solid rgba(255,255,255,.06)" } },
               h("span", { className: "tk-av", style: { width: 30, height: 30, fontSize: 11, background: tkCouleur(g.cle) } }, tkInitiales(g.nom)),
               h("div", { style: { minWidth: 0 } }, h("div", { style: { fontSize: 13, fontWeight: 650, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, g.nom), h("div", { style: { fontSize: 11, color: "#697089" } }, g.type + " · " + g.role)),
@@ -50481,6 +50542,20 @@
         return overlayNonProductifSaisies(dbSaisies, dbRapportsForage, dbChantiers);
       }, [dbSaisies, dbRapportsForage, dbChantiers]);
 
+      // Compte « taches-perso » (ex. chef de chantier) : ne recoit QUE ses taches (pour lui ou creees
+      // par lui). Toutes les pages (Taches, Mon tableau de bord, recherche) lisent ctx.dbTaches.
+      // ... ou s'il est coche « Non productif » dans Administration > Emails (memes regles)
+      var estNonProductif = (function() {
+        if (isAdmin || !currentAppUser) return false;
+        var rowNP = (parametres || []).filter(function(p) { return p && p.categorie === "emails_non_productif"; })[0];
+        if (!rowNP) return false;
+        try { var l = JSON.parse(rowNP.valeur || "[]"); return Array.isArray(l) && l.indexOf("u:" + currentAppUser.id) >= 0; } catch (e) { return false; }
+      })();
+      var tachesPerso = !isAdmin && (!!droitsMoi.tachesPerso || estNonProductif);
+      var dbTachesVisibles = tachesPerso ? (function() {
+        var moiTk = String(userEmail || "").toLowerCase();
+        return dbTaches.filter(function(t) { return t.pour === moiTk || t.par === moiTk; });
+      })() : dbTaches;
       const contextValue = {
         interventions, equipements, plans, pieces, releves, piecesEquipements, parametres, setParametres,
         isAdmin, isSecretaire, isRH, userEmail, pendingValidations, validationLog, allowedPages,
@@ -50509,7 +50584,7 @@
         linkPieceEquipement, unlinkPieceEquipement,
         addParametre, updateParametre, deleteParametre,
         approvePending, rejectPending, updatePendingItem, deletePendingItem,
-        dbTaches, tachesEtat, creerTache, majTache, majTacheSi, supprimerTache, restaurerTache, creerOccurrenceSuivante,
+        dbTaches: dbTachesVisibles, tachesPerso: tachesPerso, tachesEtat, creerTache, majTache, majTacheSi, supprimerTache, restaurerTache, creerOccurrenceSuivante,
         estValideurSuppr, demandeSuppressionTache, demanderSuppressionTache, annulerDemandeSuppressionTache, annulerOccurrenceTache,
       };
 

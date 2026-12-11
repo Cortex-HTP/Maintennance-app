@@ -65,6 +65,16 @@ async function membresBureau() {
   if (!Array.isArray(rows) || !rows.length) return null;
   try { const l = JSON.parse(rows[0].valeur || '[]'); return Array.isArray(l) ? l.map(String) : []; } catch (e) { return []; }
 }
+// Non productifs (chef de chantier, mecaniciens...) : boite personnelle comme
+// le bureau (liste choisie dans Administration > Emails). Lecture impossible =
+// liste vide (on retombe sur la regle du bureau, jamais plus d acces).
+async function membresNonProductif() {
+  const r = await fetch(urlSupabase() + "/rest/v1/parametres?select=valeur&categorie=eq.emails_non_productif", { headers: service() });
+  if (!r.ok) return [];
+  const rows = await r.json().catch(() => []);
+  if (!Array.isArray(rows) || !rows.length) return [];
+  try { const l = JSON.parse(rows[0].valeur || "[]"); return Array.isArray(l) ? l.map(String) : []; } catch (e) { return []; }
+}
 async function emailsConnexionBureau() {
   const r = await fetch(urlSupabase() + '/rest/v1/app_users?select=id,email', { headers: service() });
   if (!r.ok) { const e = new Error('lecture des comptes impossible'); e.indispo = true; throw e; }
@@ -98,7 +108,7 @@ async function identite(req, body) {
   // Seules les personnes du BUREAU (liste choisie dans Administration > Emails)
   // ont une boite personnelle. Liste pas encore choisie = tout le monde.
   const membres = await membresBureau();
-  if (membres && membres.indexOf(cleU) < 0) return { type: 'bureau', nom: (a.fiche && a.fiche.nom) || a.email, email: a.email, boite: null, horsBureau: true, estAdmin: a.estAdmin };
+  if (membres && membres.indexOf(cleU) < 0 && (await membresNonProductif()).indexOf(cleU) < 0) return { type: 'bureau', nom: (a.fiche && a.fiche.nom) || a.email, email: a.email, boite: null, horsBureau: true, estAdmin: a.estAdmin };
   const ov = await corrections([cleU]);
   const reliee = adresseDuDomaine(ov[cleU]);
   if (reliee && reliee !== a.email) {
@@ -285,7 +295,7 @@ module.exports = async function handler(req, res) {
     catch (e) { return res.status(200).json({ ok: false, etape: e.etape || 'inconnue', code: e.code || null, error: e.code === 'invalid_grant' ? 'Boite introuvable chez Google' : e.message }); }
   }
 
-  if (moi.horsBureau) return res.status(409).json({ ok: false, code: 'hors_bureau', error: 'Boîte mail réservée aux personnes du bureau (Administration › Emails)' });
+  if (moi.horsBureau) return res.status(409).json({ ok: false, code: 'hors_bureau', error: 'Boîte mail réservée aux personnes du bureau et aux non productifs (Administration › Emails)' });
   if (moi.conflit) return res.status(409).json({ ok: false, code: 'conflit', error: 'L\'adresse reliée à ton compte est celle d\'un autre compte : corrige-la dans Administration › Emails' });
   if (!moi.boite) return res.status(409).json({ ok: false, code: 'sans_boite', error: moi.type === 'employe' ? 'La boîte mail de cette machine n\'est pas encore renseignée' : 'Ton adresse @' + DOMAINE + ' n\'est pas encore renseignée' });
   let jeton;
