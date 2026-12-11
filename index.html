@@ -231,6 +231,52 @@
     const SUPABASE_URL = "https://tfmnmzyetybaeygughcs.supabase.co";
     const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InRmbW5tenlldHliYWV5Z3VnaGNzIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzYxMDIyMTQsImV4cCI6MjA5MTY3ODIxNH0.mpFFrat0OkWvm30FSt5gtW8zR4KcBjdc0V-I0NPxaVA";
     const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    // ─── Lecture seule (Administration > Utilisateurs : page reglee sur « Voir ») ───
+    // Filet de securite : tant qu'un ecran en lecture seule est affiche
+    // (LectureSeuleZone), toute ECRITURE vers les tables metier est refusee ici,
+    // au cas ou un bouton d'edition aurait echappe au masquage. Les lectures
+    // passent normalement. Taches, chat, tickets, connexions : jamais bloques.
+    var TABLES_LECTURE_SEULE = { chantiers: 1, declarations: 1, renouvellements: 1, parametres: 1, saisies_metrage: 1, affectations: 1, chantier_equipements: 1, releves_journaliers: 1, rapports_forage: 1, releves_heures: 1, demandes_conge: 1, demandes_intervention: 1, commandes_materiel_mec: 1, consommations_carburant: 1, releves_km: 1, destinataires_emails: 1, equipements: 1, interventions: 1, plans: 1, pieces: 1, releves_horametre: 1, pieces_equipements: 1, validations_recap_mensuel: 1, deleted_items: 1, rapports_en_cours: 1, bons_commande: 1, paliers_primes: 1 };
+    var lectureSeuleActive = { page: null, avertir: null };
+    function refusLectureSeule() {
+      if (lectureSeuleActive.avertir) { try { lectureSeuleActive.avertir(); } catch (e) {} }
+      var res = { data: null, error: { message: "Lecture seule : modification non autorisee", code: "lecture_seule" }, status: 403, count: null };
+      var b = {};
+      ["select", "eq", "neq", "in", "is", "gt", "gte", "lt", "lte", "like", "ilike", "match", "filter", "not", "or", "order", "limit", "range", "single", "maybeSingle", "returns", "contains", "overlaps", "throwOnError"].forEach(function(m) { b[m] = function() { return b; }; });
+      b.then = function(ok, ko) { return Promise.resolve(res).then(ok, ko); };
+      b["catch"] = function(ko) { return Promise.resolve(res)["catch"](ko); };
+      b["finally"] = function(f) { return Promise.resolve(res)["finally"](f); };
+      return b;
+    }
+    // Acces NON filtre : reserve aux « Mes demandes » (fenetre hors ecran, a son nom)
+    var supabaseFromBrut = supabase.from.bind(supabase);
+    (function() {
+      var fromOrig = supabaseFromBrut;
+      supabase.from = function(table) {
+        var q = fromOrig(table);
+        if (!lectureSeuleActive.page || !TABLES_LECTURE_SEULE[table]) return q;
+        ["insert", "update", "upsert", "delete"].forEach(function(m) { q[m] = function() { return refusLectureSeule(); }; });
+        return q;
+      };
+    })();
+    // ─── Droits fins d'un compte : cles speciales rangees dans pages_autorisees
+    // (meme principe que "coffre-rh-complet" : 0 SQL, jamais rendues en menu)
+    //   "lecture:<page>"    -> page en lecture seule (Voir)
+    //   "inter:equipements" -> Equipements : interventions + compteur seulement
+    //   "masquer-chiffres"  -> CA, marges, prix de vente masques ; pages de chiffres fermees
+    //   "mes-demandes"      -> releve d'heures / conge / demande d'intervention depuis l'admin
+    //   "fiche:<code>"      -> fiche Personnel au nom de laquelle partent ces demandes
+    var PAGES_CHIFFRES = ["prix-vente", "primes", "financement", "emprunts", "personnel", "facturation-ext"];
+    function droitsCompte(pages) {
+      var p = Array.isArray(pages) ? pages : [];
+      var lecture = {}, fiche = null;
+      p.forEach(function(k) {
+        k = String(k || "");
+        if (k.indexOf("lecture:") === 0) lecture[k.slice(8)] = true;
+        if (k.indexOf("fiche:") === 0) fiche = k.slice(6);
+      });
+      return { lecture: lecture, inter: p.indexOf("inter:equipements") >= 0, masquerChiffres: p.indexOf("masquer-chiffres") >= 0, mesDemandes: p.indexOf("mes-demandes") >= 0, fiche: fiche };
+    }
     // Pagination PostgREST : recupere TOUTES les lignes par pages de 1000
     // (PostgREST plafonne chaque select a 1000 lignes, silencieusement).
     // buildQuery DOIT porter un tri stable (.order(...).order("id")) sinon les
@@ -2947,6 +2993,42 @@
     // ─── Contexte global ────────────────────────────────────────────────
     const AppContext = createContext();
     function useAppData() { return useContext(AppContext); }
+
+    // ─── Zone « lecture seule » : enveloppe un VRAI ecran de l'app ──────────
+    // L'ecran garde exactement son aspect ; dedans, ctx.lectureSeule = true
+    // (les ecrans masquent leurs boutons d'edition), les fonctions d'ecriture
+    // du contexte sont neutralisees et le filet supabase (refusLectureSeule)
+    // bloque toute ecriture qui aurait echappe au masquage.
+    var BANDEAU_LECTURE_STYLE = { padding: "8px 16px", background: "rgba(251, 191, 36, 0.10)", border: "1px solid rgba(251, 191, 36, 0.25)", borderRadius: 10, fontSize: 12, color: "#fde68a", display: "flex", alignItems: "center", gap: 6, marginBottom: 16 };
+    var MUTATEUR_CTX_RE = /^(add|update|delete|upsert|create|save|supprimer|restaurer|remove|soft)[A-Z]/;
+    function BandeauLectureSeule(props) {
+      return h("div", { style: BANDEAU_LECTURE_STYLE }, h(Icon, { name: props.icon || "lock", size: 12, color: "#fde68a" }), props.children);
+    }
+    function LectureSeuleZone(props) {
+      var ctx = useAppData();
+      var dernierAvis = useRef(0);
+      var avertir = function() {
+        var t = Date.now();
+        if (t - dernierAvis.current < 2500) return;
+        dernierAvis.current = t;
+        if (ctx.showToast) ctx.showToast("Lecture seule : tu peux consulter, pas modifier", "info");
+      };
+      // Pose le filet DES LE RENDU (les effets des enfants passent avant ceux du parent)
+      lectureSeuleActive.page = props.page;
+      lectureSeuleActive.avertir = avertir;
+      useEffect(function() {
+        return function() { if (lectureSeuleActive.page === props.page) { lectureSeuleActive.page = null; lectureSeuleActive.avertir = null; } };
+      }, [props.page]);
+      var valeur = Object.assign({}, ctx, { lectureSeule: true });
+      Object.keys(ctx).forEach(function(k) {
+        if (typeof ctx[k] === "function" && MUTATEUR_CTX_RE.test(k)) {
+          valeur[k] = function() { avertir(); return Promise.resolve({ data: null, error: { message: "Lecture seule", code: "lecture_seule" } }); };
+        }
+      });
+      return h(AppContext.Provider, { value: valeur },
+        h(BandeauLectureSeule, null, props.message || "Lecture seule - tu peux tout consulter, les modifications restent au bureau."),
+        props.children);
+    }
     function useParams(categorie) {
       const { parametres } = useAppData();
       // Tri alphabetique par defaut sur la valeur (avec sensibilite accents/casse FR).
@@ -5646,7 +5728,9 @@
 
     // ─── Ecran Equipements ──────────────────────────────────────────────
     function EcranEquipements({ onNavigate }) {
-      const { equipements, addEquipement, updateEquipement, deleteEquipement, plans, interventions, pieces } = useAppData();
+      const { equipements, addEquipement, updateEquipement, deleteEquipement, plans, interventions, pieces, lectureSeule, modeEquipements } = useAppData();
+      // Compte limite (Voir / Inter. + compteur) : la fiche machine elle-meme ne se cree/modifie/supprime pas
+      var equipFigee = !!lectureSeule || (!!modeEquipements && modeEquipements !== "modifier");
       const [search, setSearch] = useState("");
       const [showModal, setShowModal] = useState(false);
       const [editing, setEditing] = useState(null);
@@ -5672,7 +5756,7 @@
       return h("div", null,
         h(PageHeader, { title: h(IconText, { icon: "settings", size: 20 }, "Equipements"), subtitle: equipements.length + " equipements (" + nbEngins + " engins / " + nbVL + " vehicules)", action: h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
           h(Button, { variant: "secondary", onClick: exportTravauxExcel, title: "Exporter tous les travaux a faire + les consommables a acheter en Excel" }, h(IconText, { icon: "file-down", size: 14 }, "Export travaux (Excel)")),
-          h(Button, { onClick: openNew }, "+ Nouvel equipement")) }),
+          equipFigee ? null : h(Button, { onClick: openNew }, "+ Nouvel equipement")) }),
         h("div", { style: { display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" } },
           h("button", { onClick: () => setOnglet("Engin"), style: tabStyle(onglet === "Engin") }, h(IconText, { icon: "hard-hat", size: 14 }, "Engins (" + nbEngins + ")")),
           h("button", { onClick: () => setOnglet("Vehicule"), style: tabStyle(onglet === "Vehicule") }, h(IconText, { icon: "car", size: 14 }, "Vehicules (" + nbVL + ")"))),
@@ -5702,8 +5786,8 @@
                         h("div", { style: { display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-end" } },
                           h("div", { style: { display: "flex", gap: 4, alignItems: "center" } },
                             h(StatusBadge, { status: eq.Statut }),
-                            h("button", { onClick: function(e) { openEdit(eq, e); }, style: { background: "transparent", border: "none", cursor: "pointer", fontSize: 15, padding: 4, color: "#a1a1aa" }, title: "Modifier" }, h(Icon, { name: "pencil", size: 15, color: "#a1a1aa" })),
-                            h("button", { onClick: function(e) { askDelete(eq, e); }, style: { background: "transparent", border: "none", cursor: "pointer", fontSize: 15, padding: 4, color: "#f43f5e" }, title: "Supprimer" }, h(Icon, { name: "trash-2", size: 15, color: "#f43f5e" }))),
+                            equipFigee ? null : h("button", { onClick: function(e) { openEdit(eq, e); }, style: { background: "transparent", border: "none", cursor: "pointer", fontSize: 15, padding: 4, color: "#a1a1aa" }, title: "Modifier" }, h(Icon, { name: "pencil", size: 15, color: "#a1a1aa" })),
+                            equipFigee ? null : h("button", { onClick: function(e) { askDelete(eq, e); }, style: { background: "transparent", border: "none", cursor: "pointer", fontSize: 15, padding: 4, color: "#f43f5e" }, title: "Supprimer" }, h(Icon, { name: "trash-2", size: 15, color: "#f43f5e" }))),
                           visitesDues > 0 && h("span", { style: { background: "rgba(244,63,94,0.18)", color: "#fda4af", padding: "4px 10px", borderRadius: 20, fontSize: 12, fontWeight: 700, whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", gap: 4, border: "1px solid rgba(244,63,94,0.3)" } }, h(Icon, { name: "bell-ring", size: 12, color: "#fda4af" }), visitesDues + " visite" + (visitesDues > 1 ? "s" : "") + " due" + (visitesDues > 1 ? "s" : "")),
                           alertesAnticipees.length > 0 && h("span", { style: { background: "rgba(251,191,36,0.18)", color: "#fde68a", padding: "4px 10px", borderRadius: 20, fontSize: 12, fontWeight: 700, whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", gap: 4, border: "1px solid rgba(251,191,36,0.3)" } }, h(Icon, { name: "clock", size: 12, color: "#fde68a" }), alertesAnticipees.map(function(a) { return a.plan + " dans " + a.reste + a.unite; }).join(", ")))),
                       h("div", { style: { display: "flex", flexDirection: "column", gap: 4, fontSize: 13, color: "#a1a1aa" } },
@@ -5777,7 +5861,10 @@
 
     // ─── Ecran Fiche Equipement ─────────────────────────────────────────
     function EcranFicheEquipement({ onNavigate, equipement }) {
-      const { interventions, releves, addReleve, deleteReleve, plans, pieces, piecesEquipements, linkPieceEquipement, unlinkPieceEquipement, isAdmin, dbRapportsForage, deleteIntervention, updateEquipement } = useAppData();
+      const { interventions, releves, addReleve, deleteReleve, plans, pieces, piecesEquipements, linkPieceEquipement, unlinkPieceEquipement, isAdmin, dbRapportsForage, deleteIntervention, updateEquipement, lectureSeule, modeEquipements } = useAppData();
+      // Droits Equipements : « Voir » = rien ; « Inter. + compteur » = interventions + releve seulement
+      var ficheLectureSeule = !!lectureSeule;
+      var ficheLimitee = ficheLectureSeule || (!!modeEquipements && modeEquipements !== "modifier");
       const eq = equipement;
       if (!eq) return h("div", null, h(Button, { variant: "secondary", onClick: () => onNavigate("equipements") }, h(IconText, { icon: "arrow-left", size: 14 }, "Retour")));
       const eqInterventions = interventions.filter((i) => i.EquipementId === eq.Id || i.Equipement === eq.Title);
@@ -5893,7 +5980,7 @@
       return h("div", null,
         h(PageHeader, { title: h(IconText, { icon: "clipboard-list", size: 20 }, eq.Title), subtitle: "Details et historique", action: h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
           h(Button, { variant: "secondary", onClick: () => onNavigate("equipements") }, h(IconText, { icon: "arrow-left", size: 14 }, "Retour")),
-          h(Button, { onClick: function() {
+          ficheLectureSeule ? null : h(Button, { onClick: function() {
             // Ouvre le formulaire d'intervention pre-rempli avec CET equipement,
             // et revient a la fiche apres validation (_returnTo).
             onNavigate("interventions", {
@@ -5907,7 +5994,7 @@
             });
           } }, h(IconText, { icon: "wrench", size: 14 }, "Nouvelle intervention")),
           h(Button, { variant: "secondary", onClick: function() { exporterTravauxExcel(interventions, pieces, { eq: eq }); }, title: "Exporter les travaux a faire de cette machine + les consommables a acheter (Excel)" }, h(IconText, { icon: "file-down", size: 14 }, "Export (Excel)")),
-          h(Button, { variant: "secondary", onClick: () => setShowReleveModal(true) }, vlFiche ? "+ Releve KM" : "+ Releve H/KM")) }),
+          ficheLectureSeule ? null : h(Button, { variant: "secondary", onClick: () => setShowReleveModal(true) }, vlFiche ? "+ Releve KM" : "+ Releve H/KM")) }),
         visitesDues > 0 && h("div", { style: { background: "rgba(244, 63, 94, 0.10)", border: "1px solid rgba(244, 63, 94, 0.3)", color: "#fda4af", padding: "12px 16px", borderRadius: 10, marginBottom: 16, fontWeight: 600, display: "flex", alignItems: "center", gap: 10 } },
           h(Icon, { name: "bell-ring", size: 20, color: "#fda4af" }),
           visitesDues + " visite" + (visitesDues > 1 ? "s" : "") + " preventive" + (visitesDues > 1 ? "s" : "") + " a declencher sur cet equipement"),
@@ -6077,7 +6164,7 @@
         h(Card, { style: { marginBottom: 20 } },
           h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 } },
             h("h3", { style: { margin: 0, fontSize: 16, fontWeight: 700, color: "#fafafa" } }, h(IconText, { icon: "package", size: 16, color: "#a78bfa" }, "Pieces detachees liees (" + piecesLiees.length + ")")),
-            h(Button, { variant: "secondary", onClick: () => setShowPieceModal(true), style: { padding: "8px 14px", fontSize: 13 } }, "+ Lier une piece")),
+            ficheLimitee ? null : h(Button, { variant: "secondary", onClick: () => setShowPieceModal(true), style: { padding: "8px 14px", fontSize: 13 } }, "+ Lier une piece")),
           piecesLiees.length === 0 ? h("p", { style: { textAlign: "center", color: "#71717a", padding: 20 } }, "Aucune piece liee. Cliquez sur '+ Lier une piece' pour en ajouter.") :
             h("div", { style: { overflowX: "auto", overflowY: "auto", maxHeight: 320, border: "1px solid rgba(255,255,255,0.04)", borderRadius: 8 } },
               h("table", { style: { width: "100%", borderCollapse: "collapse", fontSize: 13 } },
@@ -6094,7 +6181,7 @@
                     h("td", { style: { padding: "10px 12px", color: "#d4d4d8" } }, fmtMoney(p.PrixUnitaire)),
                     h("td", { style: { padding: "10px 12px" } }, h(StatusBadge, { status: stAct })),
                     h("td", { style: { padding: "10px 12px" } },
-                      h("button", { onClick: async () => { if (confirm("Retirer cette piece de l'equipement ?")) await unlinkPieceEquipement(p.Id, eq.Id); }, style: { background: "transparent", border: "none", cursor: "pointer", fontSize: 16, padding: 4, color: "#f43f5e" }, title: "Retirer" }, h(Icon, { name: "trash-2", size: 15, color: "#f43f5e" }))));
+                      ficheLimitee ? null : h("button", { onClick: async () => { if (confirm("Retirer cette piece de l'equipement ?")) await unlinkPieceEquipement(p.Id, eq.Id); }, style: { background: "transparent", border: "none", cursor: "pointer", fontSize: 16, padding: 4, color: "#f43f5e" }, title: "Retirer" }, h(Icon, { name: "trash-2", size: 15, color: "#f43f5e" }))));
                 }))))),
         // ── Temps restant + ETA avant chaque prochaine maintenance ──
         (function() {
@@ -6354,7 +6441,10 @@
 
     // ─── Ecran Interventions (Liste + modal de saisie) ──────────────────
     function EcranInterventions({ onNavigate, editItem }) {
-      const { interventions, deleteIntervention, updateIntervention, parametres, userEmail, equipements } = useAppData();
+      const { interventions, deleteIntervention, updateIntervention, parametres, userEmail, equipements, lectureSeule, interventionsLimitees } = useAppData();
+      // Page Interventions ouverte d'office par un droit Equipements limite (Voir / Inter. + compteur)
+      // ou en lecture seule : pas de suppression, pas de validation/rejet des demandes sous-traitant
+      var interSansSuppr = !!lectureSeule || !!interventionsLimitees;
       const [sT, setST] = useState(""); const [sM, setSM] = useState(""); const [sD, setSD] = useState(""); const [sI, setSI] = useState(""); const [sS, setSS] = useState("");
       const [sSource, setSSource] = useState("all");  // all | admin | mecanicien
       const [toDelete, setToDelete] = useState(null);
@@ -6420,7 +6510,7 @@
           if (!tauxFallback && item.MecanicienCode && mecaniciensByCode[item.MecanicienCode]) {
             tauxFallback = parseFloat(mecaniciensByCode[item.MecanicienCode].tauxHoraire) || 0;
           }
-          await updateIntervention(Object.assign({}, item, {
+          var resVal = await updateIntervention(Object.assign({}, item, {
             Statut_Intervention: "Planifiee",
             Source: item.Source || "mecanicien",
             TauxHoraireApplique: tauxFallback,
@@ -6428,6 +6518,7 @@
             ValideLe: new Date().toISOString(),
             RejeteMotif: ""
           }));
+          if (resVal && resVal.error) return; // refuse (lecture seule) : pas de fausse notification
           // Notification push au mecanicien
           sendPushToMecanicien(
             item.MecanicienCode,
@@ -6438,12 +6529,13 @@
       }
       async function rejeterDemande(item, motif) {
         try {
-          await updateIntervention(Object.assign({}, item, {
+          var resRej = await updateIntervention(Object.assign({}, item, {
             Statut_Intervention: "Rejetee",
             ValidePar: userEmail || "",
             ValideLe: new Date().toISOString(),
             RejeteMotif: motif || ""
           }));
+          if (resRej && resRej.error) return; // refuse (lecture seule) : pas de fausse notification
           // Notification push au mecanicien
           sendPushToMecanicien(
             item.MecanicienCode,
@@ -6620,7 +6712,7 @@
             h("div", { style: { display: "flex", gap: 4, alignItems: "center", flexShrink: 0 } },
               h(StatusBadge, { status: effStatus }),
               h("button", { onClick: function() { openEdit(item); }, style: { background: "transparent", border: "none", cursor: "pointer", padding: 4, color: "#a1a1aa" }, title: "Modifier" }, h(Icon, { name: "pencil", size: 15, color: "#a1a1aa" })),
-              h("button", { onClick: function() { setToDelete(item); }, style: { background: "transparent", border: "none", cursor: "pointer", padding: 4, color: "#f43f5e" }, title: "Supprimer" }, h(Icon, { name: "trash-2", size: 15, color: "#f43f5e" })))));
+              interSansSuppr ? null : h("button", { onClick: function() { setToDelete(item); }, style: { background: "transparent", border: "none", cursor: "pointer", padding: 4, color: "#f43f5e" }, title: "Supprimer" }, h(Icon, { name: "trash-2", size: 15, color: "#f43f5e" })))));
       };
       // Une colonne (Preventif ou Curatif) : en-tete colore + compteur + cartes
       var colonneInter = function(titre, icone, couleur, items, enListe) {
@@ -6662,8 +6754,8 @@
                   )
                 ),
                 h("button", { onClick: function() { openEdit(item); }, style: { padding: "6px 10px", background: "rgba(99,102,241,0.15)", border: "1px solid rgba(99,102,241,0.35)", borderRadius: 6, color: "#a5b4fc", cursor: "pointer", fontWeight: 700, fontSize: 12 } }, "👁️ Voir"),
-                h("button", { onClick: function() { validerDemande(item); }, style: { padding: "6px 10px", background: "rgba(34,197,94,0.20)", border: "1px solid rgba(34,197,94,0.40)", borderRadius: 6, color: "#86efac", cursor: "pointer", fontWeight: 700, fontSize: 12 } }, "✓ Valider"),
-                h("button", { onClick: function() { setRejeteMotifModal({ interv: item, motif: "" }); }, style: { padding: "6px 10px", background: "rgba(244,63,94,0.20)", border: "1px solid rgba(244,63,94,0.40)", borderRadius: 6, color: "#fda4af", cursor: "pointer", fontWeight: 700, fontSize: 12 } }, "✗ Rejeter")
+                interSansSuppr ? null : h("button", { onClick: function() { validerDemande(item); }, style: { padding: "6px 10px", background: "rgba(34,197,94,0.20)", border: "1px solid rgba(34,197,94,0.40)", borderRadius: 6, color: "#86efac", cursor: "pointer", fontWeight: 700, fontSize: 12 } }, "✓ Valider"),
+                interSansSuppr ? null : h("button", { onClick: function() { setRejeteMotifModal({ interv: item, motif: "" }); }, style: { padding: "6px 10px", background: "rgba(244,63,94,0.20)", border: "1px solid rgba(244,63,94,0.40)", borderRadius: 6, color: "#fda4af", cursor: "pointer", fontWeight: 700, fontSize: 12 } }, "✗ Rejeter")
               );
             })
           )
@@ -9436,7 +9528,8 @@
         h("div", { style: { padding: 40, textAlign: "center", color: "#a1a1aa" } }, "Chargement...")
       );
 
-      var actions = onglet === "vehicules"
+      // Carburant en « Voir » (Administration > Utilisateurs) : aucune saisie
+      var actions = ctx.lectureSeule ? null : onglet === "vehicules"
         ? h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
             h(Button, { onClick: function() { openCreate(true); } }, h(IconText, { icon: "fuel", size: 14 }, "Nouveau plein")),
             h(Button, { variant: "secondary", onClick: function() { var eqF = filterMachine !== "all" ? resoudreEq(filterMachine) : null; setKmModal({ date: localISODate(), eqId: eqF && estVehicule(eqF) ? eqF.Id : "", km: "" }); } }, h(IconText, { icon: "gauge", size: 14 }, "Releve km")))
@@ -13890,6 +13983,7 @@
           memeEtat = JSON.stringify(aP && { dec: aP.dec, swap: aP.swap, ajouts: aP.ajouts, affs: aP.affs, tol: aP.tol }) === jsonPre;
         } catch (eCmp) {}
         if (memeEtat) return;
+        if (ctx.lectureSeule) return; // compte en « Voir » : la simulation reste a l'ecran, jamais sauvegardee
         if (simSaveTimerRef.current) clearTimeout(simSaveTimerRef.current);
         setSimSauvee("encours");
         simSaveTimerRef.current = setTimeout(function() {
@@ -13927,7 +14021,11 @@
       // creation sans glisser (utile sur tablette). null = ferme ;
       // { id: null } = creation ; { id: N } = modification.
       var _ece = useState(null);
-      var editCE = _ece[0]; var setEditCE = _ece[1];
+      // Lecture seule (Calendrier en « Voir ») : aucune fenetre d'edition ne s'ouvre,
+      // aucun glisser-deposer ; chiffres masques si le compte est « sans chiffres »
+      var lectureSeuleCal = !!ctx.lectureSeule;
+      var sansChiffresCal = ctx.voirChiffres === false;
+      var editCE = _ece[0]; var setEditCE = function(v) { if (v && lectureSeuleCal) return; _ece[1](v); };
 
       // ── Preview de la date pendant un drag/resize ──
       var _dpv = useState({ active: false, label: "", x: 0, y: 0 });
@@ -13935,11 +14033,11 @@
 
       // ── Modal / CRUD state ──
       var _showModal = useState(false);
-      var showModal = _showModal[0]; var setShowModal = _showModal[1];
+      var showModal = _showModal[0]; var setShowModal = function(v) { if (v && lectureSeuleCal) return; _showModal[1](v); };
       var _editing = useState(null);
       var editing = _editing[0]; var setEditing = _editing[1];
       var _toDelete = useState(null);
-      var toDelete = _toDelete[0]; var setToDelete = _toDelete[1];
+      var toDelete = _toDelete[0]; var setToDelete = function(v) { if (v && lectureSeuleCal) return; _toDelete[1](v); };
 
       // ── CRUD Declarations (Supabase) ──
       var openNewDecl = function() { var today = new Date(); var fin = addMonthsFn(today, 1); setEditing({ _type: "decl", id: null, titre: "", montant: 0, recurrence: "Mensuel", status: "A venir", dateFait: null, dateDebutPeriode: formatDateISO(today), dateFinPeriode: formatDateISO(fin) }); setShowModal(true); };
@@ -14212,6 +14310,7 @@
       var handleDragStartAnnuel = function(e, itemId, dragType, tab) {
         e.preventDefault();
         e.stopPropagation();
+        if (lectureSeuleCal) return;
         var rowEl = e.target.closest("[data-annuel-row]");
         if (!rowEl) return;
         var timelineEl = rowEl.querySelector("[data-annuel-timeline]");
@@ -15603,7 +15702,7 @@
                 h("b", { style: { color: "#a5b4fc", minWidth: 46 } }, tolSemOpt + " sem."),
                 h("button", { onClick: ouvrirAjoutSim, title: "Ajouter un chantier HYPOTHETIQUE a la simulation (rien en base)", style: { padding: "7px 14px", border: "1px solid rgba(34,197,94,0.45)", borderRadius: 8, background: "rgba(34,197,94,0.12)", color: "#86efac", cursor: "pointer", fontSize: 12, fontWeight: 700 } }, "+ Ajouter un chantier"),
                 h("button", { onClick: lancerIA, style: { padding: "7px 14px", border: "none", borderRadius: 8, background: "linear-gradient(135deg, #6366f1 0%, #818cf8 100%)", color: "white", cursor: "pointer", fontSize: 12, fontWeight: 700 } }, "Caler automatiquement (IA)"),
-                (Object.keys(simDec).length || Object.keys(simSwap).length || simAjouts.length || simAffs.length) ? h("button", {
+                !lectureSeuleCal && (Object.keys(simDec).length || Object.keys(simSwap).length || simAjouts.length || simAffs.length) ? h("button", {
                   onClick: appliquerSimulation,
                   title: "Ecrit la simulation dans le planning REEL : chantiers decales (dates + bandes machines), machines echangees, affectations posees, chantiers simules crees en A venir. Confirmation detaillee avant toute ecriture.",
                   style: { padding: "7px 14px", border: "none", borderRadius: 8, background: "linear-gradient(135deg, #059669 0%, #10b981 100%)", color: "white", cursor: "pointer", fontSize: 12, fontWeight: 700 }
@@ -16247,12 +16346,12 @@
       var openNew = activeTab === "declarations" ? openNewDecl : activeTab === "renouvellements" ? openNewRen : openNewChant;
 
       return h("div", null,
-        h(PageHeader, { title: h(IconText, { icon: "calendar", size: 20 }, "Planning"), subtitle: "Declarations, Renouvellements et Chantiers", action: h(Button, { onClick: openNew }, h(IconText, { icon: "plus", size: 14 }, "Nouveau")) }),
+        h(PageHeader, { title: h(IconText, { icon: "calendar", size: 20 }, "Planning"), subtitle: "Declarations, Renouvellements et Chantiers", action: lectureSeuleCal ? null : h(Button, { onClick: openNew }, h(IconText, { icon: "plus", size: 14 }, "Nouveau")) }),
         h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))", gap: 16, marginBottom: 24 } },
-          h(KPICard, { icon: h(Icon, { name: "wallet", size: 32, color: "#a78bfa" }), label: "A provisionner", value: fmtNum(totalAprovisionner), color: "#a78bfa" }),
+          sansChiffresCal ? null : h(KPICard, { icon: h(Icon, { name: "wallet", size: 32, color: "#a78bfa" }), label: "A provisionner", value: fmtNum(totalAprovisionner), color: "#a78bfa" }),
           h(KPICard, { icon: h(Icon, { name: "file-check", size: 32, color: "#059669" }), label: "Docs a renouveler", value: String(docsARenouveler), color: "#059669" }),
-          h(KPICard, { icon: h(Icon, { name: "briefcase", size: 32, color: "#d97706" }), label: "CA Previsionnel " + anneePlanning, value: fmtNum(caChantiers), color: "#d97706" }),
-          h(KPICard, { icon: h(Icon, { name: ratioCashPlan.aDonnees ? "banknote" : "trending-up", size: 32, color: "#2563eb" }), label: (ratioCashPlan.aDonnees ? "Marge cash % " : "Marge % ") + anneePlanning, value: margeChantiers == null ? "—" : (margeChantiers + "%"), color: margeChantiers != null && margeChantiers < 0 ? "#dc2626" : "#2563eb" })
+          sansChiffresCal ? null : h(KPICard, { icon: h(Icon, { name: "briefcase", size: 32, color: "#d97706" }), label: "CA Previsionnel " + anneePlanning, value: fmtNum(caChantiers), color: "#d97706" }),
+          sansChiffresCal ? null : h(KPICard, { icon: h(Icon, { name: ratioCashPlan.aDonnees ? "banknote" : "trending-up", size: 32, color: "#2563eb" }), label: (ratioCashPlan.aDonnees ? "Marge cash % " : "Marge % ") + anneePlanning, value: margeChantiers == null ? "—" : (margeChantiers + "%"), color: margeChantiers != null && margeChantiers < 0 ? "#dc2626" : "#2563eb" })
         ),
         // Chantiers et Planning engins raisonnent a l'ANNEE (filtre + saut annuel) ;
         // Declarations / Renouvellements gardent la navigation mensuelle en vue liste.
@@ -16269,7 +16368,7 @@
           h("button", { onClick: function() { setActiveTab("chantiers"); }, style: { padding: "12px 16px", border: "none", background: activeTab === "chantiers" ? "linear-gradient(135deg, #6366f1 0%, #818cf8 100%)" : "transparent", color: activeTab === "chantiers" ? "white" : "#a1a1aa", cursor: "pointer", fontSize: 14, fontWeight: 600, borderRadius: "6px 6px 0 0", transition: "all 0.2s" } }, "Chantiers"),
           h("button", { onClick: function() { setActiveTab("maintenances"); }, style: { padding: "12px 16px", border: "none", background: activeTab === "maintenances" ? "linear-gradient(135deg, #6366f1 0%, #818cf8 100%)" : "transparent", color: activeTab === "maintenances" ? "white" : "#a1a1aa", cursor: "pointer", fontSize: 14, fontWeight: 600, borderRadius: "6px 6px 0 0", transition: "all 0.2s" } }, "Planning engins"),
           h("button", { onClick: function() { setActiveTab("optimisation"); }, style: { padding: "12px 16px", border: "none", background: activeTab === "optimisation" ? "linear-gradient(135deg, #6366f1 0%, #818cf8 100%)" : "transparent", color: activeTab === "optimisation" ? "white" : "#a1a1aa", cursor: "pointer", fontSize: 14, fontWeight: 600, borderRadius: "6px 6px 0 0", transition: "all 0.2s" } }, "Optimisation " + (currentMonth.getFullYear() + 1)),
-          h("button", { onClick: function() { setActiveTab("declarations"); }, style: { padding: "12px 16px", border: "none", background: activeTab === "declarations" ? "linear-gradient(135deg, #6366f1 0%, #818cf8 100%)" : "transparent", color: activeTab === "declarations" ? "white" : "#a1a1aa", cursor: "pointer", fontSize: 14, fontWeight: 600, borderRadius: "6px 6px 0 0", transition: "all 0.2s" } }, "Declarations"),
+          sansChiffresCal ? null : h("button", { onClick: function() { setActiveTab("declarations"); }, style: { padding: "12px 16px", border: "none", background: activeTab === "declarations" ? "linear-gradient(135deg, #6366f1 0%, #818cf8 100%)" : "transparent", color: activeTab === "declarations" ? "white" : "#a1a1aa", cursor: "pointer", fontSize: 14, fontWeight: 600, borderRadius: "6px 6px 0 0", transition: "all 0.2s" } }, "Declarations"),
           h("button", { onClick: function() { setActiveTab("renouvellements"); }, style: { padding: "12px 16px", border: "none", background: activeTab === "renouvellements" ? "linear-gradient(135deg, #6366f1 0%, #818cf8 100%)" : "transparent", color: activeTab === "renouvellements" ? "white" : "#a1a1aa", cursor: "pointer", fontSize: 14, fontWeight: 600, borderRadius: "6px 6px 0 0", transition: "all 0.2s" } }, "Renouvellements")
         ),
         activeTab === "declarations" && h("div", null,
@@ -16285,13 +16384,13 @@
                     h("div", { style: { fontSize: 13, color: "#a1a1aa" } }, decl.recurrence + " - " + formatDateFr(decl.dateDebutPeriode) + " - " + formatDateFr(decl.dateFinPeriode))
                   ),
                   h("div", { style: { display: "flex", gap: 4, alignItems: "center" } },
-                    h("button", { onClick: function() { openEditDecl(decl); }, style: actionBtnStyle, title: "Modifier" }, h(Icon, { name: "pencil", size: 14, color: "#a1a1aa" })),
-                    h("button", { onClick: function() { setToDelete({ type: "decl", id: decl.id, titre: decl.titre }); }, style: actionBtnStyle, title: "Supprimer" }, h(Icon, { name: "trash-2", size: 14, color: "#dc2626" })),
+                    lectureSeuleCal ? null : h("button", { onClick: function() { openEditDecl(decl); }, style: actionBtnStyle, title: "Modifier" }, h(Icon, { name: "pencil", size: 14, color: "#a1a1aa" })),
+                    lectureSeuleCal ? null : h("button", { onClick: function() { setToDelete({ type: "decl", id: decl.id, titre: decl.titre }); }, style: actionBtnStyle, title: "Supprimer" }, h(Icon, { name: "trash-2", size: 14, color: "#dc2626" })),
                     h(StatusBadge, { status: decl.status })
                   )
                 ),
                 h("div", { style: { fontSize: 24, fontWeight: 700, color: "#059669", marginBottom: 12 } }, fmtMoney(decl.montant)),
-                decl.status === "A venir" ? h("button", { onClick: function() { handleMarquerFait(decl); }, style: { width: "100%", background: "#059669", color: "white", border: "none", padding: "8px 12px", borderRadius: 6, cursor: "pointer", fontSize: 13, fontWeight: 600 } }, "Marquer fait") : h("div", { style: { fontSize: 12, color: "#a1a1aa" } }, "Fait le " + decl.dateFait)
+                decl.status === "A venir" && !lectureSeuleCal ? h("button", { onClick: function() { handleMarquerFait(decl); }, style: { width: "100%", background: "#059669", color: "white", border: "none", padding: "8px 12px", borderRadius: 6, cursor: "pointer", fontSize: 13, fontWeight: 600 } }, "Marquer fait") : h("div", { style: { fontSize: 12, color: "#a1a1aa" } }, "Fait le " + decl.dateFait)
               );
             })
           ) : renderAnnuel()
@@ -16305,8 +16404,8 @@
                 h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "start", marginBottom: 12 } },
                   h("h3", { style: { fontSize: 15, fontWeight: 700, margin: 0, flex: 1 } }, renewal.titre),
                   h("div", { style: { display: "flex", gap: 4, alignItems: "center" } },
-                    h("button", { onClick: function() { openEditRen(renewal); }, style: actionBtnStyle, title: "Modifier" }, h(Icon, { name: "pencil", size: 14, color: "#a1a1aa" })),
-                    h("button", { onClick: function() { setToDelete({ type: "ren", id: renewal.id, titre: renewal.titre }); }, style: actionBtnStyle, title: "Supprimer" }, h(Icon, { name: "trash-2", size: 14, color: "#dc2626" })),
+                    lectureSeuleCal ? null : h("button", { onClick: function() { openEditRen(renewal); }, style: actionBtnStyle, title: "Modifier" }, h(Icon, { name: "pencil", size: 14, color: "#a1a1aa" })),
+                    lectureSeuleCal ? null : h("button", { onClick: function() { setToDelete({ type: "ren", id: renewal.id, titre: renewal.titre }); }, style: actionBtnStyle, title: "Supprimer" }, h(Icon, { name: "trash-2", size: 14, color: "#dc2626" })),
                     h("span", { style: { fontSize: 12, fontWeight: 700, color: statusColor, background: statusColor === "#059669" ? "rgba(34,197,94,0.15)" : statusColor === "#d97706" ? "rgba(251, 191, 36, 0.15)" : "rgba(244, 63, 94, 0.15)", padding: "4px 8px", borderRadius: 4 } }, status)
                   )
                 ),
@@ -16341,8 +16440,8 @@
                 h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 } },
                   h("h3", { style: { fontSize: 15, fontWeight: 700, margin: 0, flex: 1 } }, chantier.titre, chantierClientBadge(chantier)),
                   h("div", { style: { display: "flex", gap: 4, alignItems: "center" } },
-                    h("button", { onClick: function() { openEditChant(chantier); }, style: actionBtnStyle, title: "Modifier" }, h(Icon, { name: "pencil", size: 14, color: "#a1a1aa" })),
-                    h("button", { onClick: function() { setToDelete({ type: "chant", id: chantier.id, titre: chantier.titre }); }, style: actionBtnStyle, title: "Supprimer" }, h(Icon, { name: "trash-2", size: 14, color: "#dc2626" }))
+                    lectureSeuleCal ? null : h("button", { onClick: function() { openEditChant(chantier); }, style: actionBtnStyle, title: "Modifier" }, h(Icon, { name: "pencil", size: 14, color: "#a1a1aa" })),
+                    lectureSeuleCal ? null : h("button", { onClick: function() { setToDelete({ type: "chant", id: chantier.id, titre: chantier.titre }); }, style: actionBtnStyle, title: "Supprimer" }, h(Icon, { name: "trash-2", size: 14, color: "#dc2626" }))
                   )
                 ),
                 h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 120px), 1fr))", gap: 8, marginBottom: 12, fontSize: 13 } },
@@ -16350,19 +16449,19 @@
                     h("div", { style: { color: "#a1a1aa", marginBottom: 4, fontSize: 11 } }, "Metrage"),
                     h("div", { style: { fontWeight: 700, fontSize: 14 } }, fmtNum(chantier.metrage) + " m")
                   ),
-                  h("div", { style: { background: "rgba(255,255,255,0.04)", padding: 10, borderRadius: 6 } },
+                  sansChiffresCal ? null : h("div", { style: { background: "rgba(255,255,255,0.04)", padding: 10, borderRadius: 6 } },
                     h("div", { style: { color: "#a1a1aa", marginBottom: 4, fontSize: 11 } }, "Prix/m"),
                     h("div", { style: { fontWeight: 700, fontSize: 14, color: "#059669" } }, fmtNum(chantier.prixMetre) + " XPF")
                   ),
-                  caJourVal > 0 ? h("div", { style: { background: "rgba(167,139,250,0.15)", padding: 10, borderRadius: 6, cursor: "help" }, title: "CA/jour = metrage moyen (" + Math.round(caJourInfo.metJour) + " m/j sur 14 derniers jours productifs) x prix/m (" + fmtNum(chantier.prixMetre) + " XPF/m) = " + fmtNum(Math.round(caJourVal)) + " XPF/jour" },
+                  caJourVal > 0 && !sansChiffresCal ? h("div", { style: { background: "rgba(167,139,250,0.15)", padding: 10, borderRadius: 6, cursor: "help" }, title: "CA/jour = metrage moyen (" + Math.round(caJourInfo.metJour) + " m/j sur 14 derniers jours productifs) x prix/m (" + fmtNum(chantier.prixMetre) + " XPF/m) = " + fmtNum(Math.round(caJourVal)) + " XPF/jour" },
                     h("div", { style: { color: "#a1a1aa", marginBottom: 4, fontSize: 11 } }, "CA/J"),
                     h("div", { style: { fontWeight: 700, fontSize: 14, color: "#c4b5fd" } }, fmtCaChant(caJourVal))
                   ) : null,
-                  h("div", { style: { background: "rgba(255,255,255,0.04)", padding: 10, borderRadius: 6 } },
+                  sansChiffresCal ? null : h("div", { style: { background: "rgba(255,255,255,0.04)", padding: 10, borderRadius: 6 } },
                     h("div", { style: { color: "#a1a1aa", marginBottom: 4, fontSize: 11 } }, "CA"),
                     h("div", { style: { fontWeight: 700, fontSize: 14, color: "#2563eb" } }, fmtNum(ca) + " XPF")
                   ),
-                  h("div", { style: { background: "rgba(255,255,255,0.04)", padding: 10, borderRadius: 6, cursor: coutMetreCarte > 0 ? "help" : "default" }, title: margePercent != null ? ("Marge = CA - cout (" + ((parseFloat(chantier.depensesPrevues) || 0) > 0 ? "depenses saisies" : (machineDomPlan[String(chantier.id)] ? ("cout " + (ratioCashPlan.aDonnees ? "CASH " : "") + "machine " + machineDomPlan[String(chantier.id)] + " : " + fmtNum(Math.round(coutMetreCarte)) + " XPF/m" + (ratioCashPlan.aDonnees ? " (comptable x ratio cash " + ratioCashPlan.ratio.toFixed(2) + ")" : "")) : ("cout/m global " + (ratioCashPlan.aDonnees ? "CASH " : "FEC ") + fmtNum(Math.round(coutMetreCarte)) + " XPF/m (aucun rapport sur ce chantier)"))) + ") = " + fmtNum(Math.round(marge)) + " XPF") : "Cout indisponible (renseigne depenses prevues ou attends les donnees compta)" },
+                  sansChiffresCal ? null : h("div", { style: { background: "rgba(255,255,255,0.04)", padding: 10, borderRadius: 6, cursor: coutMetreCarte > 0 ? "help" : "default" }, title: margePercent != null ? ("Marge = CA - cout (" + ((parseFloat(chantier.depensesPrevues) || 0) > 0 ? "depenses saisies" : (machineDomPlan[String(chantier.id)] ? ("cout " + (ratioCashPlan.aDonnees ? "CASH " : "") + "machine " + machineDomPlan[String(chantier.id)] + " : " + fmtNum(Math.round(coutMetreCarte)) + " XPF/m" + (ratioCashPlan.aDonnees ? " (comptable x ratio cash " + ratioCashPlan.ratio.toFixed(2) + ")" : "")) : ("cout/m global " + (ratioCashPlan.aDonnees ? "CASH " : "FEC ") + fmtNum(Math.round(coutMetreCarte)) + " XPF/m (aucun rapport sur ce chantier)"))) + ") = " + fmtNum(Math.round(marge)) + " XPF") : "Cout indisponible (renseigne depenses prevues ou attends les donnees compta)" },
                     h("div", { style: { color: "#a1a1aa", marginBottom: 4, fontSize: 11 } }, ratioCashPlan.aDonnees ? "Marge cash" : "Marge"),
                     h("div", { style: { fontWeight: 700, fontSize: 14, color: margePercent == null ? "#a1a1aa" : (margePercent >= 0 ? "#059669" : "#dc2626") } }, margePercent == null ? "—" : (margePercent + "%"))
                   )
@@ -16416,6 +16515,7 @@
           activeChantiers.sort(function(a, b) { return parseDate(a.dateDebut) - parseDate(b.dateDebut); });
 
           function onChipDragStart(e, eqId) {
+            if (lectureSeuleCal) { e.preventDefault(); return; }
             e.dataTransfer.effectAllowed = "copy";
             e.dataTransfer.setData("text/x-engin-id", String(eqId));
           }
@@ -20574,8 +20674,8 @@
           var x2 = padL + w.endIdx * (barW + gap) + barW + 1;
           var cx = (x1 + x2) / 2;
           weekBg.push(h("rect", { key: "wkbg" + wIdx, x: x1, y: padT, width: x2 - x1, height: chartHt, fill: wIdx % 2 === 0 ? "rgba(99,102,241,0.04)" : "rgba(99,102,241,0.10)" }));
-          if (w.caSum > 0) {
-            // Pill avec CA semaine
+          if (w.caSum > 0 && ctxAv.voirChiffres !== false) {
+            // Pill avec CA semaine (masquee pour un compte « sans chiffres »)
             var pillW = Math.min(x2 - x1 - 4, 120);
             weekCaLabels.push(h("g", { key: "wkca" + wIdx },
               h("rect", { x: cx - pillW / 2, y: 6, width: pillW, height: 22, rx: 11, fill: "rgba(37,99,235,0.15)", stroke: "rgba(37,99,235,0.45)", strokeWidth: 1 }),
@@ -20657,7 +20757,7 @@
             h("div", { style: { display: "flex", gap: 12, fontSize: 12, fontWeight: 600, alignItems: "center", flexWrap: "wrap" } },
               h("span", { style: { color: "#a78bfa" } }, "Réalisé : " + fmtNum(totalMoisMet) + " m"),
               totalForecastMet > 0 ? h("span", { style: { color: "#93c5fd" } }, "Prévu : +" + fmtNum(Math.round(totalForecastMet)) + " m") : null,
-              h("span", { style: { display: "inline-flex", alignItems: "center", gap: 6, padding: "4px 12px", borderRadius: 999, background: "rgba(37,99,235,0.15)", border: "1px solid rgba(37,99,235,0.45)", color: "#93c5fd", fontWeight: 800 } }, h(Icon, { name: "wallet", size: 12, color: "#93c5fd" }), "CA mois projeté : " + fmtNum(totalMoisCA + totalForecastCA) + " XPF")
+              ctxAv.voirChiffres === false ? null : h("span", { style: { display: "inline-flex", alignItems: "center", gap: 6, padding: "4px 12px", borderRadius: 999, background: "rgba(37,99,235,0.15)", border: "1px solid rgba(37,99,235,0.45)", color: "#93c5fd", fontWeight: 800 } }, h(Icon, { name: "wallet", size: 12, color: "#93c5fd" }), "CA mois projeté : " + fmtNum(totalMoisCA + totalForecastCA) + " XPF")
             )
           ),
           h("div", { style: { overflowX: "auto" } },
@@ -20760,8 +20860,8 @@
           subtitle: "Suivi des chantiers actifs",
           action: h(React.Fragment, null,
             h(Button, { variant: "secondary", onClick: function() { setAnalyseArrets("tous"); } }, h(IconText, { icon: "bar-chart-3", size: 14 }, "Analyse des arrets")),
-            h(Button, { variant: "secondary", onClick: function() { setShowImport(true); } }, h(IconText, { icon: "upload", size: 14 }, "Importer")),
-            h(Button, { onClick: openNewChantier }, h(IconText, { icon: "plus", size: 14, color: "white" }, "Nouveau chantier"))
+            ctxAv.lectureSeule ? null : h(Button, { variant: "secondary", onClick: function() { setShowImport(true); } }, h(IconText, { icon: "upload", size: 14 }, "Importer")),
+            ctxAv.lectureSeule ? null : h(Button, { onClick: openNewChantier }, h(IconText, { icon: "plus", size: 14, color: "white" }, "Nouveau chantier"))
           )
         }),
         showImport ? h(ImportRelevesModal, { onClose: function() { setShowImport(false); } }) : null,
@@ -20809,7 +20909,7 @@
           h(KPICard, { icon: h(Icon, { name: "briefcase", size: 32, color: "#a78bfa" }), label: "Chantiers actifs", value: String(activeChantiers.length), color: "#a78bfa" }),
           h(KPICard, { icon: h(Icon, { name: "trending-up", size: 32, color: "#059669" }), label: "Avancement global", value: avancementGlobal + "%", color: "#059669" }),
           h(KPICard, { icon: h(Icon, { name: "move", size: 32, color: "#d97706" }), label: "Metrage realise", value: fmtNum(totalRealiseAll) + " m", color: "#d97706" }),
-          h(KPICard, { icon: h(Icon, { name: "wallet", size: 32, color: "#2563eb" }), label: "CA realise", value: fmtNum(totalCARealisedAll), color: "#2563eb" })
+          ctxAv.voirChiffres === false ? null : h(KPICard, { icon: h(Icon, { name: "wallet", size: 32, color: "#2563eb" }), label: "CA realise", value: fmtNum(totalCARealisedAll), color: "#2563eb" })
         ),
         // Courbe de progression
         renderChart(),
@@ -20830,6 +20930,7 @@
           // la production du jour, seulement avec le MIX de chantiers, et au 1er du mois
           // quand la base de cout (arretee au dernier mois complet) se rafraichit.
           (function() {
+            if (ctxAv.voirChiffres === false) return null; // compte « sans chiffres »
             var enCoursM = activeChantiers.filter(function(c) { return c.statut === "En cours"; });
             var caC = 0, coutC = 0, caR = 0, coutR = 0, nbSansCout = 0;
             enCoursM.forEach(function(c) {
@@ -21209,8 +21310,8 @@
                   h("div", { style: { flex: 1 } },
                     h("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 8 } },
                       h("h3", { style: { fontSize: 16, fontWeight: 700, margin: 0 } }, chantier.titre, chantierClientBadge(chantier)),
-                      h("button", { onClick: function(e) { e.stopPropagation(); openEditChantier(chantier); }, style: actionBtnStyleAv, title: "Modifier" }, h(Icon, { name: "pencil", size: 14, color: "#a1a1aa" })),
-                      h("button", { onClick: function(e) { e.stopPropagation(); setToDelete({ id: chantier.id, titre: chantier.titre }); }, style: actionBtnStyleAv, title: "Supprimer" }, h(Icon, { name: "trash-2", size: 14, color: "#ef4444" }))
+                      ctxAv.lectureSeule ? null : h("button", { onClick: function(e) { e.stopPropagation(); openEditChantier(chantier); }, style: actionBtnStyleAv, title: "Modifier" }, h(Icon, { name: "pencil", size: 14, color: "#a1a1aa" })),
+                      ctxAv.lectureSeule ? null : h("button", { onClick: function(e) { e.stopPropagation(); setToDelete({ id: chantier.id, titre: chantier.titre }); }, style: actionBtnStyleAv, title: "Supprimer" }, h(Icon, { name: "trash-2", size: 14, color: "#ef4444" }))
                     ),
                     h("div", { style: { display: "flex", gap: 16, alignItems: "center", marginBottom: 8 } },
                       h("span", { style: { fontSize: 12, fontWeight: 600, color: "#a1a1aa" } }, formatDateFrAv(chantier.dateDebut) + " - " + formatDateFrAv(chantier.dateFin)),
@@ -21255,7 +21356,7 @@
                     h("div", { style: { fontSize: 11, color: "#a1a1aa", fontWeight: 600 } }, realise + " / " + chantier.metrage + " m (" + avancement + "%)")
                   ),
                   // Indicateur CA mois (a cote du bloc texte date/titre/metrage)
-                  h("div", { onClick: function(e) { e.stopPropagation(); }, style: { flexShrink: 0, display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4, padding: "10px 14px", borderRadius: 10, background: "linear-gradient(135deg, rgba(37,99,235,0.18), rgba(37,99,235,0.06))", border: "1px solid rgba(37,99,235,0.35)", minWidth: 140 } },
+                  ctxAv.voirChiffres === false ? null : h("div", { onClick: function(e) { e.stopPropagation(); }, style: { flexShrink: 0, display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4, padding: "10px 14px", borderRadius: 10, background: "linear-gradient(135deg, rgba(37,99,235,0.18), rgba(37,99,235,0.06))", border: "1px solid rgba(37,99,235,0.35)", minWidth: 140 } },
                     h("div", { style: { fontSize: 10, fontWeight: 700, color: "#93c5fd", textTransform: "uppercase", letterSpacing: 0.5, display: "flex", alignItems: "center", gap: 4 } }, h(Icon, { name: "wallet", size: 11, color: "#93c5fd" }), "CA mois"),
                     h("div", { style: { fontSize: 16, fontWeight: 800, color: "#dbeafe", lineHeight: 1.1 } }, fmtNum(caMois)),
                     h("div", { style: { fontSize: 9, fontWeight: 600, color: "#93c5fd", opacity: 0.85 } }, "XPF · " + currentMonth.toLocaleDateString("fr-FR", { month: "short", year: "2-digit" }))
@@ -21710,7 +21811,7 @@
                       healthMsg = "Retard de metrage : " + fmtNum(Math.round(retardMetres)) + " m sous l'objectif";
                       healthDetail = "Le chantier est en retard sur le rythme contractuel. Si la productivite ne s'ameliore pas, la fin sera decalee.";
                     }
-                    if (margePct < 10) {
+                    if (margePct < 10 && ctxAv.voirChiffres !== false) {
                       healthClass = "bad";
                       healthMsg = "Rentabilite a risque (" + margePct + "% de marge prevue)";
                       healthDetail = "Marge prevue faible. Revoir les depenses ou negocier le prix metre.";
@@ -21891,7 +21992,7 @@
                             badgeColor: useFallback ? "#a1a1aa" : "#86efac",
                             badgeBg: useFallback ? "rgba(255,255,255,0.04)" : "rgba(34,197,94,0.15)"
                           }),
-                          KpiTile({
+                          ctxAv.voirChiffres === false ? null : KpiTile({
                             icon: "wallet", accent: "#22d3ee",
                             label: "CA restant",
                             value: caRestant >= 1000000 ? (caRestant / 1000000).toFixed(1) + " MF" : fmtNum(Math.round(caRestant / 1000)) + " k",
@@ -21902,7 +22003,7 @@
                             badgeBg: "rgba(34,211,238,0.15)",
                             tooltip: "CA total contrat (" + fmtNum(chantier.metrage) + " m x " + fmtNum(prixMetre) + " XPF/m) : " + fmtNum(Math.round(caTotal)) + " XPF\nCA deja realise : " + fmtNum(Math.round(caTotal - caRestant)) + " XPF\nCA restant a facturer : " + fmtNum(Math.round(caRestant)) + " XPF"
                           }),
-                          KpiTile({
+                          ctxAv.voirChiffres === false ? null : KpiTile({
                             icon: ratioCashAv.aDonnees ? "banknote" : "trending-up",
                             accent: margePct >= 20 ? "#22c55e" : margePct >= 10 ? "#fbbf24" : "#f43f5e",
                             label: ratioCashAv.aDonnees ? "Marge cash" : "Marge nette",
@@ -21914,7 +22015,7 @@
                             badgeBg: margePct >= 20 ? "rgba(34,197,94,0.15)" : margePct >= 10 ? "rgba(251,191,36,0.15)" : "rgba(244,63,94,0.15)",
                             tooltip: coutSource
                           }),
-                          caJourPrev > 0 ? KpiTile({
+                          caJourPrev > 0 && ctxAv.voirChiffres !== false ? KpiTile({
                             icon: "target",
                             accent: caJourRangSt.color,
                             label: "CA/J",
@@ -22055,7 +22156,7 @@
                           }),
                           // Labels CA semaine
                           weeksMini.map(function(w, wIdx) {
-                            if (w.caSum <= 0) return null;
+                            if (w.caSum <= 0 || ctxAv.voirChiffres === false) return null;
                             var x1 = 20 + w.startIdx * (barW + 2);
                             var x2 = 20 + w.endIdx * (barW + 2) + barW;
                             var cx = (x1 + x2) / 2;
@@ -22153,8 +22254,8 @@
                     );
                   })(),
                   h("div", { style: { marginBottom: 8, display: "flex", alignItems: "center", gap: 12 } },
-                    h("div", { style: { fontSize: 13, fontWeight: 600, color: "#e5e7eb" } }, "Saisie metrage journalier (m)"),
-                    h("div", { style: { display: "flex", gap: 6, alignItems: "center" } },
+                    h("div", { style: { fontSize: 13, fontWeight: 600, color: "#e5e7eb" } }, ctxAv.lectureSeule ? "Metrage journalier (m)" : "Saisie metrage journalier (m)"),
+                    ctxAv.lectureSeule ? null : h("div", { style: { display: "flex", gap: 6, alignItems: "center" } },
                       CHANTIER_EVENT_TYPES.map(function(evt) {
                         var isActive = chantierBrush === evt.key;
                         return h("button", {
@@ -22265,7 +22366,7 @@
                               isPainting: chPainting,
                               onPaintStart: function() { setChPainting(true); },
                               onBrushApply: propagateBrushToEmployees,
-                              readOnly: hasMachines,
+                              readOnly: hasMachines || !!ctxAv.lectureSeule,
                               overrideValue: hasMachines ? (sumPerDay[dayOfMonth] || 0) : undefined,
                               meteoDay: mDay
                             });
@@ -22288,7 +22389,7 @@
                                   h("div", { style: { fontSize: 11, fontWeight: 800, color: "#c7d2fe", letterSpacing: 0.4, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, m.code),
                                   h("div", { style: { fontSize: 9, fontWeight: 500, color: "#71717a", marginTop: 1 } }, unlocked ? "Edition" : "Lecture")
                                 ),
-                                h("button", {
+                                ctxAv.lectureSeule ? null : h("button", {
                                   onClick: function() { toggleMachineRowUnlock(chantier.id, m.equipementId); },
                                   title: unlocked ? "Verrouiller la ligne (lecture seule)" : "Deverrouiller pour editer les valeurs",
                                   style: { background: unlocked ? "rgba(251,191,36,0.15)" : "rgba(255,255,255,0.05)", border: unlocked ? "1px solid rgba(251,191,36,0.4)" : "1px solid rgba(255,255,255,0.1)", borderRadius: 6, padding: 4, cursor: "pointer", display: "flex", alignItems: "center", flexShrink: 0 }
@@ -22370,7 +22471,7 @@
                     ),
                     h("div", { style: { fontSize: 12, color: "#a1a1aa", marginBottom: 8 } }, _fdate(c.dateDebut) + " - " + _fdate(c.dateFin)),
                     h("div", { style: { fontSize: 13, marginBottom: 6 } }, fmtNum(real) + " / " + fmtNum(obj) + " m (" + pct + "%)"),
-                    h("div", { style: { fontSize: 13, fontWeight: 700, color: "#2563eb" } }, "CA : " + fmtNum(ca) + " XPF")
+                    ctxAv.voirChiffres === false ? null : h("div", { style: { fontSize: 13, fontWeight: 700, color: "#2563eb" } }, "CA : " + fmtNum(ca) + " XPF")
                   );
                 })
               )
@@ -22655,12 +22756,12 @@
                     ) : null
                   ),
                   h("div", { style: { display: "flex", gap: 4, marginLeft: 8, flexShrink: 0 } },
-                    h("button", { onClick: function() { openEditChantier(chantier); }, style: { background: "rgba(99,102,241,0.15)", border: "1px solid rgba(167,139,250,0.30)", padding: "6px 8px", borderRadius: 8, cursor: "pointer", display: "flex", alignItems: "center" }, title: "Modifier" }, h(Icon, { name: "pencil", size: 14, color: "#c4b5fd" })),
-                    h("button", { onClick: function() { setToDelete({ id: chantier.id, titre: chantier.titre }); }, style: { background: "rgba(244,63,94,0.10)", border: "1px solid rgba(244,63,94,0.25)", padding: "6px 8px", borderRadius: 8, cursor: "pointer", display: "flex", alignItems: "center" }, title: "Supprimer" }, h(Icon, { name: "trash-2", size: 14, color: "#fda4af" }))
+                    ctxAv.lectureSeule ? null : h("button", { onClick: function() { openEditChantier(chantier); }, style: { background: "rgba(99,102,241,0.15)", border: "1px solid rgba(167,139,250,0.30)", padding: "6px 8px", borderRadius: 8, cursor: "pointer", display: "flex", alignItems: "center" }, title: "Modifier" }, h(Icon, { name: "pencil", size: 14, color: "#c4b5fd" })),
+                    ctxAv.lectureSeule ? null : h("button", { onClick: function() { setToDelete({ id: chantier.id, titre: chantier.titre }); }, style: { background: "rgba(244,63,94,0.10)", border: "1px solid rgba(244,63,94,0.25)", padding: "6px 8px", borderRadius: 8, cursor: "pointer", display: "flex", alignItems: "center" }, title: "Supprimer" }, h(Icon, { name: "trash-2", size: 14, color: "#fda4af" }))
                   )
                 ),
-                // ── BANNIERE POINT MORT (au-dessus de la grille) ──
-                pointMortMetres > 0 ? h("div", { style: { background: margePrev >= 0 ? "linear-gradient(135deg, rgba(99,102,241,0.12), rgba(34,197,94,0.10))" : "linear-gradient(135deg, rgba(244,63,94,0.15), rgba(251,191,36,0.08))", padding: "14px 18px", borderRadius: 12, border: "1px solid " + (margePrev >= 0 ? "rgba(99,102,241,0.30)" : "rgba(244,63,94,0.35)"), marginBottom: 10 } },
+                // ── BANNIERE POINT MORT (au-dessus de la grille) ── (masquee : compte « sans chiffres »)
+                pointMortMetres > 0 && ctxAv.voirChiffres !== false ? h("div", { style: { background: margePrev >= 0 ? "linear-gradient(135deg, rgba(99,102,241,0.12), rgba(34,197,94,0.10))" : "linear-gradient(135deg, rgba(244,63,94,0.15), rgba(251,191,36,0.08))", padding: "14px 18px", borderRadius: 12, border: "1px solid " + (margePrev >= 0 ? "rgba(99,102,241,0.30)" : "rgba(244,63,94,0.35)"), marginBottom: 10 } },
                   h("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 10 } },
                     h(Icon, { name: "trending-up", size: 16, color: margePrev >= 0 ? "#a5b4fc" : "#fda4af" }),
                     h("div", { style: { fontSize: 11, fontWeight: 800, color: margePrev >= 0 ? "#a5b4fc" : "#fda4af", textTransform: "uppercase", letterSpacing: 1.2 }, title: ratioCashAv.aDonnees ? ("Vision TRESORERIE : metres a produire pour couvrir les DECAISSEMENTS attribues au chantier.\n\nCout cash " + fmtNum(Math.round(coutMPrev)) + " XPF/m = cout comptable " + fmtNum(Math.round(coutMetreChantier(chantier.id))) + " XPF/m x ratio cash " + ratioCashAv.ratio.toFixed(2) + ".") : "Vision comptable (pas encore de mouvements bancaires importes)." },
@@ -22701,7 +22802,7 @@
                     joursOuvres > 0 ? h("div", { style: { fontSize: 9.5, color: "#71717a", marginTop: 1 } }, "(theo " + Math.round(metragesParJour) + " m/j · pertes ponderees " + Math.round(ratioPertesSafe * 100) + "% : 30% 3 jours, " + Math.round(ratioPertesSteady * 100) + "% reste " + (hasHistorical90j ? "hist 90j" : "defaut +2%") + ")") : null,
                     moyenneJourSite > 0 ? h("div", { style: { fontSize: 10.5, color: moyenneJourSite >= metragesParJour ? "#86efac" : "#fda4af", marginTop: 2, fontWeight: 700 } }, "Moy. site " + Math.round(moyenneJourSite) + " m/j" + (moyenneJourSite >= metragesParJour ? " (OK)" : " (-" + Math.round(metragesParJour - moyenneJourSite) + ")")) : null
                   ),
-                  h("div", { style: { background: "rgba(52,211,153,0.08)", padding: "12px 14px", borderRadius: 10, border: "1px solid rgba(52,211,153,0.18)" } },
+                  ctxAv.voirChiffres === false ? null : h("div", { style: { background: "rgba(52,211,153,0.08)", padding: "12px 14px", borderRadius: 10, border: "1px solid rgba(52,211,153,0.18)" } },
                     h("div", { style: { fontSize: 10, fontWeight: 800, color: "#86efac", textTransform: "uppercase", letterSpacing: 1, marginBottom: 5 } }, "CA total prevu"),
                     h("div", { style: { fontSize: 20, fontWeight: 900, color: "#fafafa", fontFamily: "monospace" } }, fmtNum(caTotalPrev) + " XPF"),
                     h("div", { style: { fontSize: 10.5, color: "#94a3b8", marginTop: 3 } }, prixPrev > 0 ? fmtNum(prixPrev) + " XPF/m" : "Prix non defini")
@@ -23390,8 +23491,9 @@
           h("span", { style: { display: "flex", alignItems: "center", gap: 6 } },
             h("span", { style: { width: 16, height: 15, borderRadius: 4, background: "rgba(120,113,108,0.45)", display: "inline-block" } }), "Hors contrat (avant embauche / entre deux contrats / apres fin)")
         ),
-        // Brush selector (chantier palette)
-        h("div", { style: { background: "rgba(36, 40, 60, 0.85)", backdropFilter: "blur(20px) saturate(180%)", WebkitBackdropFilter: "blur(20px) saturate(180%)", borderRadius: 12, border: "1px solid var(--border)", padding: 16, marginBottom: 16, boxShadow: "var(--shadow-sm)" } },
+        // Brush selector (chantier palette) — absent en lecture seule : sans
+        // pinceau, aucune case ne se modifie (clics et glisser inactifs)
+        ctx.lectureSeule ? null : h("div", { style: { background: "rgba(36, 40, 60, 0.85)", backdropFilter: "blur(20px) saturate(180%)", WebkitBackdropFilter: "blur(20px) saturate(180%)", borderRadius: 12, border: "1px solid var(--border)", padding: 16, marginBottom: 16, boxShadow: "var(--shadow-sm)" } },
           h("div", { style: { fontSize: 12, fontWeight: 700, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 10 } }, "Outil de peinture"),
           h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" } },
             activeChantiers.filter(function(c) { return c.statut === "En cours"; }).map(function(ch) {
@@ -27288,6 +27390,29 @@
       var closeModal = function() { setShowModal(false); setEditing(null); };
 
       var subKeys = SOUMISSIONS_SUBPAGES.map(function(s) { return s.key; });
+      // ── Droits fins (cles speciales, voir droitsCompte) ──
+      // Pages qui acceptent « Voir » : l'ecran sait masquer ses boutons d'edition
+      var PAGES_MODE_VOIR = ["statistiques", "equipements", "carburant", "planning", "avancement", "planning-employes", "soumissions"];
+      var estCleDroitFin = function(k) { k = String(k || ""); return k === "coffre-rh-complet" || k === "masquer-chiffres" || k === "mes-demandes" || k.indexOf("fiche:") === 0 || k.indexOf("lecture:") === 0 || k.indexOf("inter:") === 0; };
+      // Role « Chef de chantier » : tout voir du terrain, toucher seulement a sa
+      // journee, aux interventions + compteurs et au carburant, sans les chiffres
+      var PRESET_CHEF_CHANTIER = ["accueil", "statistiques", "lecture:statistiques", "planning", "lecture:planning", "avancement", "lecture:avancement", "planning-employes", "lecture:planning-employes",
+        "soumissions", "lecture:soumissions", "soumissions_releves", "soumissions_conges", "soumissions_commandes", "soumissions_interventions", "soumissions_rapports",
+        "equipements", "inter:equipements", "carburant", "masquer-chiffres", "mes-demandes"];
+      var modePage = function(pages, key) {
+        pages = pages || [];
+        if (pages.indexOf(key) < 0) return "non";
+        if (pages.indexOf("lecture:" + key) >= 0) return "voir";
+        if (pages.indexOf("inter:" + key) >= 0) return "inter";
+        return "modifier";
+      };
+      var setModePage = function(key, mode) {
+        if (!editing) return;
+        var cur = (editing.pagesAutorisees || []).filter(function(k) { return k !== "lecture:" + key && k !== "inter:" + key; });
+        if (mode === "voir") cur.push("lecture:" + key);
+        if (mode === "inter") cur.push("inter:" + key);
+        setEditing(Object.assign({}, editing, { pagesAutorisees: cur }));
+      };
 
       var togglePage = function(pageKey) {
         if (!editing) return;
@@ -27295,7 +27420,7 @@
         var idx = current.indexOf(pageKey);
         var copy;
         if (idx >= 0) {
-          copy = current.filter(function(k) { return k !== pageKey; });
+          copy = current.filter(function(k) { return k !== pageKey && k !== "lecture:" + pageKey && k !== "inter:" + pageKey; });
           // Si on decoche "soumissions", on retire aussi toutes ses sous-pages
           if (pageKey === "soumissions") {
             copy = copy.filter(function(k) { return subKeys.indexOf(k) < 0; });
@@ -27326,12 +27451,17 @@
         if ((editing.pagesAutorisees || []).indexOf("envoi-validation-client") >= 0) all.push("envoi-validation-client");
         if ((editing.pagesAutorisees || []).indexOf("envoi-rapport-client") >= 0) all.push("envoi-rapport-client");
         if ((editing.pagesAutorisees || []).indexOf("renvoi-rapport-signe") >= 0) all.push("renvoi-rapport-signe");
+        // Droits fins conserves (coffre RH, lecture seule, chiffres, mes demandes)
+        (editing.pagesAutorisees || []).forEach(function(k) { if (estCleDroitFin(k) && all.indexOf(k) < 0) all.push(k); });
+        if (all.indexOf("masquer-chiffres") >= 0) all = all.filter(function(k) { return PAGES_CHIFFRES.indexOf(k) < 0; });
         setEditing(Object.assign({}, editing, { pagesAutorisees: all }));
       };
 
       var deselectAllPages = function() {
         if (!editing) return;
-        setEditing(Object.assign({}, editing, { pagesAutorisees: [] }));
+        // Garde les droits individuels (coffre RH, chiffres, mes demandes), pas les modes de pages
+        var garde = (editing.pagesAutorisees || []).filter(function(k) { return estCleDroitFin(k) && k.indexOf("lecture:") !== 0 && k.indexOf("inter:") !== 0; });
+        setEditing(Object.assign({}, editing, { pagesAutorisees: garde }));
       };
 
       var filtered = users.filter(function(u) {
@@ -27372,6 +27502,13 @@
                   setEditing(Object.assign({}, f, { role: newRole, pagesAutorisees: pagesMagasinier }));
                   return;
                 }
+                // Chef de chantier : pages pre-reglees (lecture seule + interventions/compteur + carburant,
+                // sans les chiffres, avec Mes demandes). La fiche Personnel choisie est conservee.
+                if (newRole === "Chef de chantier") {
+                  var ficheGardee = (f.pagesAutorisees || []).filter(function(k) { return String(k).indexOf("fiche:") === 0; });
+                  setEditing(Object.assign({}, f, { role: newRole, pagesAutorisees: PRESET_CHEF_CHANTIER.concat(ficheGardee) }));
+                  return;
+                }
                 // Si on passe en non-admin, retirer toutes les pages adminOnly
                 if (newRole !== "Administrateur") {
                   var adminOnlyKeys = ALL_PAGES.filter(function(p) { return p.adminOnly; }).map(function(p) { return p.key; });
@@ -27382,6 +27519,7 @@
                 h("option", { value: "Administrateur" }, "Administrateur"),
                 h("option", { value: "Secretaire" }, "Secretaire RH"),
                 h("option", { value: "Magasinier" }, "Magasinier"),
+                h("option", { value: "Chef de chantier" }, "Chef de chantier"),
                 h("option", { value: "Utilisateur" }, "Utilisateur")
               )),
               h(FormField, { label: "Statut" }, h("select", { style: selectStyle, value: f.statut, onChange: function(e) { upd("statut", e.target.value); } },
@@ -27412,6 +27550,76 @@
                 )
               );
             }()) : null,
+            // Droit individuel : voir les chiffres (CA, marges, prix de vente).
+            // Decoche = cle "masquer-chiffres" : montants masques + pages de chiffres fermees.
+            f.role !== "Administrateur" ? (function() {
+              var voit = (f.pagesAutorisees || []).indexOf("masquer-chiffres") < 0;
+              return h("div", {
+                onClick: function() {
+                  var cur = (f.pagesAutorisees || []).slice();
+                  if (voit) { cur.push("masquer-chiffres"); cur = cur.filter(function(k) { return PAGES_CHIFFRES.indexOf(k) < 0; }); }
+                  else cur = cur.filter(function(k) { return k !== "masquer-chiffres"; });
+                  upd("pagesAutorisees", cur);
+                },
+                style: { display: "flex", alignItems: "flex-start", gap: 10, cursor: "pointer", userSelect: "none", padding: "12px 14px", borderRadius: 10, marginBottom: 12, background: voit ? "rgba(245,158,11,0.10)" : "rgba(255,255,255,0.03)", border: "1px solid " + (voit ? "rgba(245,158,11,0.40)" : "rgba(255,255,255,0.08)") }
+              },
+                h("div", { style: { width: 18, height: 18, marginTop: 1, flexShrink: 0, borderRadius: 5, background: voit ? "#f59e0b" : "transparent", border: "2px solid " + (voit ? "#f59e0b" : "#52525b"), display: "flex", alignItems: "center", justifyContent: "center" } },
+                  voit ? h(Icon, { name: "check", size: 12, color: "#1c1407" }) : null),
+                h("div", null,
+                  h("div", { style: { fontSize: 13, fontWeight: 700, color: voit ? "#fcd34d" : "#d4d4d8" } }, "Voir les chiffres (chiffre d'affaires, marges, prix de vente)"),
+                  h("div", { style: { fontSize: 11, color: "#a1a1aa", marginTop: 3, lineHeight: 1.45 } },
+                    voit ? "Cet utilisateur voit les montants sur les pages cochees ci-dessous."
+                         : "Montants masques partout (Accueil, Avancement, Calendrier, Soumissions) et pages de chiffres fermees (Prix de vente, Primes, Financement, Emprunts, Personnel, Facturation).")
+                )
+              );
+            }()) : null,
+            // Droit individuel : « Mes demandes » (releve d'heures, conge, demande
+            // d'intervention depuis l'admin, a son nom). Cle "mes-demandes" + "fiche:<code>".
+            f.role !== "Administrateur" ? (function() {
+              var actif = (f.pagesAutorisees || []).indexOf("mes-demandes") >= 0;
+              var ficheCle = (f.pagesAutorisees || []).filter(function(k) { return String(k).indexOf("fiche:") === 0; })[0] || "";
+              var fichesPerso = (function() {
+                try {
+                  var row = (ctxAu.parametres || []).find(function(pr) { return pr.categorie === "personnel_data"; });
+                  var arr = row && row.valeur ? (typeof row.valeur === "string" ? JSON.parse(row.valeur) : row.valeur) : [];
+                  return (Array.isArray(arr) ? arr : []).filter(function(p) { return p && p.code && !p.roleMecanicien; })
+                    .map(function(p) { return { code: String(p.code), nom: ((p.prenom || "") + " " + (p.nom || "")).trim() || String(p.code), email: String(p.email || "").toLowerCase() }; })
+                    .sort(function(a, b) { return a.nom.localeCompare(b.nom, "fr", { sensitivity: "base" }); });
+                } catch (e) { return []; }
+              })();
+              var parEmail = fichesPerso.filter(function(p) { return p.email && p.email === String(f.email || "").toLowerCase(); })[0];
+              return h("div", { style: { padding: "12px 14px", borderRadius: 10, marginBottom: 12, background: actif ? "rgba(56,189,248,0.08)" : "rgba(255,255,255,0.03)", border: "1px solid " + (actif ? "rgba(56,189,248,0.40)" : "rgba(255,255,255,0.08)") } },
+                h("div", {
+                  onClick: function() {
+                    var cur = (f.pagesAutorisees || []).slice();
+                    if (actif) cur = cur.filter(function(k) { return k !== "mes-demandes"; }); else cur.push("mes-demandes");
+                    upd("pagesAutorisees", cur);
+                  },
+                  style: { display: "flex", alignItems: "flex-start", gap: 10, cursor: "pointer", userSelect: "none" }
+                },
+                  h("div", { style: { width: 18, height: 18, marginTop: 1, flexShrink: 0, borderRadius: 5, background: actif ? "#38bdf8" : "transparent", border: "2px solid " + (actif ? "#38bdf8" : "#52525b"), display: "flex", alignItems: "center", justifyContent: "center" } },
+                    actif ? h(Icon, { name: "check", size: 12, color: "#062033" }) : null),
+                  h("div", null,
+                    h("div", { style: { fontSize: 13, fontWeight: 700, color: actif ? "#7dd3fc" : "#d4d4d8" } }, "Mes demandes : releves d'heures, conges, demandes d'intervention"),
+                    h("div", { style: { fontSize: 11, color: "#a1a1aa", marginTop: 3, lineHeight: 1.45 } },
+                      actif ? "Il les fait depuis l'admin (menu « Mes demandes »), a son nom. Elles arrivent dans Soumissions et partent par email comme celles du terrain."
+                            : "Sans ce droit, il passe par l'APP Employes.")
+                  )
+                ),
+                actif ? h("div", { style: { marginTop: 10, marginLeft: 28 } },
+                  h("div", { style: { fontSize: 11, color: "#a1a1aa", fontWeight: 600, marginBottom: 4 } }, "Fiche Personnel (au nom de qui partent ses demandes)"),
+                  h("select", { style: selectStyle, value: ficheCle ? ficheCle.slice(6) : "", onChange: function(e) {
+                    var v = e.target.value;
+                    var cur = (f.pagesAutorisees || []).filter(function(k) { return String(k).indexOf("fiche:") !== 0; });
+                    if (v) cur.push("fiche:" + v);
+                    upd("pagesAutorisees", cur);
+                  } },
+                    h("option", { value: "" }, parEmail ? "Reliee par son email : " + parEmail.nom : "Choisir sa fiche..."),
+                    fichesPerso.map(function(p) { return h("option", { key: p.code, value: p.code }, p.nom); })),
+                  !ficheCle && !parEmail ? h("div", { style: { fontSize: 11, color: "#fca5a5", marginTop: 4 } }, "Aucune fiche reliee : choisis-la, sinon ses demandes seront refusees.") : null
+                ) : null
+              );
+            }()) : null,
             h("div", { style: { marginTop: 4 } },
               h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 } },
                 h("div", { style: { fontSize: 13, fontWeight: 700, color: "#e5e7eb" } }, "Pages autorisees"),
@@ -27432,10 +27640,26 @@
                     ? { display: "flex", alignItems: "center", gap: 10, padding: "10px 14px", borderRadius: 8, border: "1px solid " + (checked ? "rgba(236,72,153,0.60)" : "rgba(236,72,153,0.30)"), background: checked ? "linear-gradient(135deg, rgba(236,72,153,0.25), rgba(236,72,153,0.08))" : "linear-gradient(135deg, rgba(236,72,153,0.12), rgba(236,72,153,0.04))", color: "#e5e7eb", cursor: "pointer", fontSize: 13, fontWeight: 700, gridColumn: "1 / -1", transition: "all 0.15s" }
                     : { display: "flex", alignItems: "center", gap: 8, padding: "6px 10px", borderRadius: 6, border: "1px solid " + (checked ? "rgba(129,140,248,0.5)" : "rgba(255,255,255,0.1)"), background: checked ? "rgba(99,102,241,0.15)" : "rgba(255,255,255,0.04)", color: "#e5e7eb", cursor: "pointer", fontSize: 12, fontWeight: checked ? 600 : 400, transition: "all 0.15s" };
                   var iconColor = isSoumissions ? "#f9a8d4" : (checked ? "#a78bfa" : "#71717a");
-                  return h("label", { key: page.key, style: cardStyle },
-                    h("input", { type: "checkbox", checked: checked, onChange: function() { togglePage(page.key); }, style: { accentColor: isSoumissions ? "#ec4899" : "#818cf8" } }),
+                  // Chiffres masques : les pages de chiffres sont fermees (non cochables)
+                  var bloqueChiffres = f.role !== "Administrateur" && (f.pagesAutorisees || []).indexOf("masquer-chiffres") >= 0 && PAGES_CHIFFRES.indexOf(page.key) >= 0;
+                  if (bloqueChiffres) cardStyle = Object.assign({}, cardStyle, { opacity: 0.45, cursor: "not-allowed" });
+                  // Mode de la page : Voir (lecture seule) / Inter. + compteur / Modifier
+                  var modes = f.role !== "Administrateur" && checked && PAGES_MODE_VOIR.indexOf(page.key) >= 0 ? (page.key === "equipements" ? ["voir", "inter", "modifier"] : ["voir", "modifier"]) : null;
+                  var modeActuel = modePage(f.pagesAutorisees, page.key);
+                  var LIB_MODE = { voir: "Voir", inter: "Inter. + compteur", modifier: "Modifier" };
+                  var COUL_MODE = { voir: ["rgba(56,189,248,0.22)", "#bae6fd"], inter: ["rgba(245,158,11,0.25)", "#fde68a"], modifier: ["rgba(99,102,241,0.30)", "#e0e7ff"] };
+                  if (modes) cardStyle = Object.assign({}, cardStyle, { flexWrap: "wrap" });
+                  return h("label", { key: page.key, style: cardStyle, title: bloqueChiffres ? "Page de chiffres : coche « Voir les chiffres » d'abord" : undefined },
+                    h("input", { type: "checkbox", checked: checked && !bloqueChiffres, disabled: bloqueChiffres, onChange: function() { togglePage(page.key); }, style: { accentColor: isSoumissions ? "#ec4899" : "#818cf8" } }),
                     h(Icon, { name: page.icon, size: isSoumissions ? 16 : 14, color: iconColor }),
                     h("span", null, page.label),
+                    modes ? h("span", { style: { marginLeft: "auto", display: "inline-flex", background: "rgba(0,0,0,0.3)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 6, padding: 2, flexShrink: 0 } },
+                      modes.map(function(md) {
+                        var on = modeActuel === md;
+                        return h("button", { key: md, type: "button", title: md === "voir" ? "Lecture seule : il consulte sans rien modifier" : (md === "inter" ? "Seulement creer des interventions et saisir le compteur" : "Comme aujourd'hui"),
+                          onClick: function(e) { e.preventDefault(); e.stopPropagation(); setModePage(page.key, md); },
+                          style: { border: "none", fontFamily: "inherit", fontSize: 11, fontWeight: 600, padding: "3px 8px", borderRadius: 4, cursor: "pointer", whiteSpace: "nowrap", background: on ? COUL_MODE[md][0] : "transparent", color: on ? COUL_MODE[md][1] : "#a1a1aa" } }, LIB_MODE[md]);
+                      })) : null,
                     isSoumissions ? h("span", { style: { marginLeft: "auto", background: "rgba(236,72,153,0.20)", border: "1px solid rgba(236,72,153,0.40)", color: "#f9a8d4", fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 999, textTransform: "uppercase", letterSpacing: 0.3 } }, "Nouveau") : null
                   );
                 })
@@ -27535,7 +27759,18 @@
                         h("td", { style: Object.assign({}, tdStyle, { color: "#a1a1aa" }) }, u.email),
                         h("td", { style: tdStyle },
                           h("span", { style: { fontSize: 11, fontWeight: 600, padding: "2px 8px", borderRadius: 4, background: u.role === "Administrateur" ? "rgba(167,139,250,0.15)" : u.role === "Secretaire" ? "rgba(6,182,212,0.15)" : "rgba(34,197,94,0.12)", color: u.role === "Administrateur" ? "#a78bfa" : u.role === "Secretaire" ? "#67e8f9" : "#86efac", border: "1px solid " + (u.role === "Administrateur" ? "rgba(167,139,250,0.3)" : u.role === "Secretaire" ? "rgba(6,182,212,0.3)" : "rgba(34,197,94,0.3)") } }, u.role === "Secretaire" ? "Secretaire RH" : u.role),
-                          (u.pagesAutorisees || []).indexOf("coffre-rh-complet") >= 0 ? h("span", { style: { marginLeft: 6, fontSize: 10.5, fontWeight: 700, padding: "2px 8px", borderRadius: 4, background: "rgba(6,182,212,0.15)", color: "#67e8f9", border: "1px solid rgba(6,182,212,0.3)" }, title: "Acces complet au Coffre-fort RH" }, "Coffre RH complet") : null
+                          (u.pagesAutorisees || []).indexOf("coffre-rh-complet") >= 0 ? h("span", { style: { marginLeft: 6, fontSize: 10.5, fontWeight: 700, padding: "2px 8px", borderRadius: 4, background: "rgba(6,182,212,0.15)", color: "#67e8f9", border: "1px solid rgba(6,182,212,0.3)" }, title: "Acces complet au Coffre-fort RH" }, "Coffre RH complet") : null,
+                          (function() {
+                            if (u.role === "Administrateur") return null;
+                            var dr = droitsCompte(u.pagesAutorisees);
+                            var nbLecture = Object.keys(dr.lecture).length;
+                            var pastille = function(txt, c, titre) { return h("span", { key: txt, title: titre, style: { marginLeft: 6, fontSize: 10.5, fontWeight: 700, padding: "2px 8px", borderRadius: 4, background: c[0], color: c[1], border: "1px solid " + c[2] } }, txt); };
+                            return [
+                              nbLecture ? pastille(nbLecture + " en lecture", ["rgba(56,189,248,0.12)", "#7dd3fc", "rgba(56,189,248,0.3)"], "Pages en lecture seule : " + Object.keys(dr.lecture).join(", ")) : null,
+                              dr.masquerChiffres ? pastille("Sans chiffres", ["rgba(245,158,11,0.12)", "#fcd34d", "rgba(245,158,11,0.3)"], "Chiffre d'affaires, marges et prix de vente masques") : null,
+                              dr.mesDemandes ? pastille("Mes demandes", ["rgba(16,185,129,0.12)", "#6ee7b7", "rgba(16,185,129,0.3)"], "Releves d'heures, conges, demandes d'intervention depuis l'admin") : null
+                            ];
+                          })()
                         ),
                         h("td", { style: tdStyle },
                           h("span", { style: { fontSize: 11, fontWeight: 600, color: "#a1a1aa" } }, pageCount + " / " + ALL_PAGES.length + " pages")
@@ -27981,6 +28216,9 @@
 
     function EcranStatistiques() {
       var ctx = useAppData();
+      // Compte « sans chiffres » (Administration > Utilisateurs) : CA, couts, salaires,
+      // marges, seuil et tresorerie masques ; metrage / sondeurs / activites restent
+      var voirChiffresSt = ctx.voirChiffres !== false;
       var pieces = ctx.pieces || [];
       var dbChantiers = ctx.dbChantiers || [];
       var equipements = ctx.equipements || [];
@@ -30136,9 +30374,9 @@
             kpiCard("indigo", "rocket", Math.round(totalMetres).toLocaleString("fr-FR") + " m", "Metrage total", "Annuel projete : " + Math.round(metragesAnnuelProj).toLocaleString("fr-FR") + " m" + (nbChantiersPlanifies > 0 ? " (planning)" : " (extrapolation)")),
             // CA et CA projete : ACTIVITES FACTURABLES INCLUSES dans les grandes
             // valeurs (metrage + activites), decomposition dans le sous-titre.
-            kpiCard("green", "coins", fmtCaCompact(caPeriode + caFactPeriode) + " XPF", "CA (" + periodLabelShort + ")", "Metrage : " + fmtCaCompact(caPeriode) + " + Activites : " + fmtCaCompact(caFactPeriode) + " XPF · Annuel " + now.getFullYear() + " (" + daysElapsed + "j) : " + fmtCaCompact(caYTD + caFactYTD) + " XPF (" + fmtCaCompact(caYTD) + " + " + fmtCaCompact(caFactYTD) + ")"),
-            kpiCard("red", "trending-up", fmtCaCompact(caProjPeriode + caFactPeriode * projRatioMois) + " XPF", "CA projete (" + periodLabelShort + ")", "Annuel projete : " + fmtCaCompact(caAnnuelProj + caActAnnuelProj) + " XPF · Metrage : " + fmtCaCompact(caAnnuelProj) + " + Activites : " + fmtCaCompact(caActAnnuelProj) + " XPF - " + (nbChantiersPlanifies > 0 ? "Realise + " + nbChantiersPlanifies + " chantier(s) planifie(s)" : "Extrapolation lineaire (pas de planning)") + (period === "mois" ? "" : " (periode passee : projete = realise)")),
-            kpiCard("pink", "package-x", fmtXPF(totalCoutConso), "Cout consommables", "Annuel projete : " + fmtCaCompact(coutConsoAnnuelProj) + " XPF"),
+            !voirChiffresSt ? null : kpiCard("green", "coins", fmtCaCompact(caPeriode + caFactPeriode) + " XPF", "CA (" + periodLabelShort + ")", "Metrage : " + fmtCaCompact(caPeriode) + " + Activites : " + fmtCaCompact(caFactPeriode) + " XPF · Annuel " + now.getFullYear() + " (" + daysElapsed + "j) : " + fmtCaCompact(caYTD + caFactYTD) + " XPF (" + fmtCaCompact(caYTD) + " + " + fmtCaCompact(caFactYTD) + ")"),
+            !voirChiffresSt ? null : kpiCard("red", "trending-up", fmtCaCompact(caProjPeriode + caFactPeriode * projRatioMois) + " XPF", "CA projete (" + periodLabelShort + ")", "Annuel projete : " + fmtCaCompact(caAnnuelProj + caActAnnuelProj) + " XPF · Metrage : " + fmtCaCompact(caAnnuelProj) + " + Activites : " + fmtCaCompact(caActAnnuelProj) + " XPF - " + (nbChantiersPlanifies > 0 ? "Realise + " + nbChantiersPlanifies + " chantier(s) planifie(s)" : "Extrapolation lineaire (pas de planning)") + (period === "mois" ? "" : " (periode passee : projete = realise)")),
+            !voirChiffresSt ? null : kpiCard("pink", "package-x", fmtXPF(totalCoutConso), "Cout consommables", "Annuel projete : " + fmtCaCompact(coutConsoAnnuelProj) + " XPF"),
             kpiCard("amber", "zap", productivite.toFixed(1) + " m/h", "Productivite foration", "Annuel YTD : " + productiviteYTD.toFixed(1) + " m/h")
           ),
           // ── Rentabilite PAR MACHINE = CA generé - coûts complets (marge nette/jour) ──
@@ -30147,6 +30385,7 @@
           // + emprunts + charges indirectes ventilees (charges fixes, carburant VL, personnel hors-equipe).
           // Marge/jour = (CA total période / jours travaillés) - (coût total période / jours travaillés).
           (function() {
+            if (!voirChiffresSt) return null;
             // Filtre : uniquement les machines actives (dernier jour travaille dans les 7 derniers jours)
             // Les machines qui n'ont pas bosse depuis 7j+ sont masquees pour ne pas biaiser la lecture
             // de la rentabilite (ex : machine 2 jours puis arret ne represente pas la realite courante).
@@ -30237,7 +30476,7 @@
           }()),
           // Phase 1 tresorerie previsionnelle : DEPLACEE tout en bas (juste avant CarteGeolocSondeurs)
           // Ligne 1 : Periode (compactes) — Seuil + Cout/m + Gain/m sur toute la periode
-          seuilMois > 0 ? h("div", { style: { display: "flex", gap: 10, marginBottom: 10, flexWrap: "wrap" } },
+          seuilMois > 0 && voirChiffresSt ? h("div", { style: { display: "flex", gap: 10, marginBottom: 10, flexWrap: "wrap" } },
             // Seuil rentabilite (compact)
             h("div", { style: { flex: "1 1 220px", background: "rgba(251,191,36,0.10)", border: "1px solid rgba(251,191,36,0.30)", borderRadius: 10, padding: "10px 14px", display: "flex", alignItems: "center", gap: 10 } },
               h(Icon, { name: "target", size: 18, color: "#fde68a" }),
@@ -30422,7 +30661,7 @@
                   }) : null,
                   // Pills "Sem" en haut (jour uniquement) - affiche le CA en XPF
                   // Si la semaine inclut des forecasts -> pill avec bordure pointillee
-                  !isMonthlyView ? weeks.map(function(w, wi) {
+                  !isMonthlyView && voirChiffresSt ? weeks.map(function(w, wi) {
                     if (w.total <= 0) return null;
                     var x1 = paddingLR + w.startIdx * (barW + gap);
                     var x2 = paddingLR + w.endIdx * (barW + gap) + barW;
@@ -30467,7 +30706,8 @@
                     var x = paddingLR + idx * (barW + gap);
                     // Seuil indexe sur la TRESO (cash), repli compta si indisponible
                     var seuilForBar = isMonthlyView ? (seuilTresoMois != null ? seuilTresoMois : seuilMois) : (seuilTresoJour != null ? seuilTresoJour : seuilJour);
-                    var canCompare = seuilForBar > 0 && d.value > 0 && (isMonthlyView || !d.isWE);
+                    // Compte « sans chiffres » : barres neutres (la couleur trahirait le seuil de rentabilite)
+                    var canCompare = voirChiffresSt && seuilForBar > 0 && d.value > 0 && (isMonthlyView || !d.isWE);
                     var barColor;
                     if (canCompare) {
                       barColor = d.value >= seuilForBar ? "#22c55e" : "#f43f5e";
@@ -30510,6 +30750,7 @@
                   // Trait horizontal SEUIL RENTABILITE (design epure)
                   (function() {
                     // Trait seuil indexe sur la TRESO (cash decaisse), repli compta
+                    if (!voirChiffresSt) return null;
                     var sMois = seuilTresoMois != null ? seuilTresoMois : seuilMois;
                     var sJour = seuilTresoJour != null ? seuilTresoJour : seuilJour;
                     var estTreso = seuilTresoMois != null;
@@ -30537,13 +30778,13 @@
               }())),
               // Legende sous le graph
               h("div", { style: { display: "flex", gap: 12, fontSize: 10.5, color: "#94a3b8", marginTop: 8, flexWrap: "wrap", justifyContent: "center" } },
-                h("span", { style: { display: "flex", alignItems: "center", gap: 5 } }, h("span", { style: { width: 10, height: 10, borderRadius: 2, background: "#22c55e" } }), "≥ seuil rentab."),
-                h("span", { style: { display: "flex", alignItems: "center", gap: 5 } }, h("span", { style: { width: 10, height: 10, borderRadius: 2, background: "#f43f5e" } }), "< seuil rentab."),
+                voirChiffresSt ? h("span", { style: { display: "flex", alignItems: "center", gap: 5 } }, h("span", { style: { width: 10, height: 10, borderRadius: 2, background: "#22c55e" } }), "≥ seuil rentab.") : null,
+                voirChiffresSt ? h("span", { style: { display: "flex", alignItems: "center", gap: 5 } }, h("span", { style: { width: 10, height: 10, borderRadius: 2, background: "#f43f5e" } }), "< seuil rentab.") : null,
                 h("span", { style: { display: "flex", alignItems: "center", gap: 5 } }, h("span", { style: { width: 10, height: 10, borderRadius: 2, background: "#7c3aed" } }), "jour realise"),
                 h("span", { style: { display: "flex", alignItems: "center", gap: 5 } }, h("span", { style: { width: 10, height: 10, borderRadius: 2, background: "#c4b5fd", border: "1px dashed #7c3aed" } }), "previsionnel"),
                 h("span", { style: { display: "flex", alignItems: "center", gap: 5 } }, h("span", { style: { display: "inline-block", width: 14, height: 0, borderTop: "2px dashed #34d399" } }), "moy/jour saisi (semaine)"),
-                h("span", { style: { display: "flex", alignItems: "center", gap: 5 } }, h("span", { style: { width: 12, height: 1.5, background: "#86efac", borderTop: "1px dashed #86efac" } }), "seuil"),
-                h("span", { style: { display: "flex", alignItems: "center", gap: 5 } }, h("span", { style: { background: "rgba(167,139,250,0.20)", color: "#c4b5fd", padding: "1px 6px", borderRadius: 5, fontSize: 9, fontWeight: 700 } }, "Sem"), "CA semaine")
+                voirChiffresSt ? h("span", { style: { display: "flex", alignItems: "center", gap: 5 } }, h("span", { style: { width: 12, height: 1.5, background: "#86efac", borderTop: "1px dashed #86efac" } }), "seuil") : null,
+                voirChiffresSt ? h("span", { style: { display: "flex", alignItems: "center", gap: 5 } }, h("span", { style: { background: "rgba(167,139,250,0.20)", color: "#c4b5fd", padding: "1px 6px", borderRadius: 5, fontSize: 9, fontWeight: 700 } }, "Sem"), "CA semaine") : null
               )
             ),
             h("div", { style: Object.assign({}, sectionStyle, { display: "flex", flexDirection: "column" }) },
@@ -30597,7 +30838,7 @@
                     h("div", { style: { background: "rgba(255,255,255,0.06)", height: 8, borderRadius: 999, overflow: "hidden" } },
                       h("div", { style: { width: Math.max(2, widthPct) + "%", height: "100%", background: "linear-gradient(90deg, #f9a8d4, #ec4899)", borderRadius: 999 } })
                     ),
-                    h("div", { style: { fontWeight: 700, fontFamily: "monospace", fontSize: 11, color: "#f9a8d4", whiteSpace: "nowrap" } }, Math.round(c.qty) + " · " + Math.round(c.cout).toLocaleString("fr-FR"))
+                    h("div", { style: { fontWeight: 700, fontFamily: "monospace", fontSize: 11, color: "#f9a8d4", whiteSpace: "nowrap" } }, Math.round(c.qty) + (voirChiffresSt ? " · " + Math.round(c.cout).toLocaleString("fr-FR") : ""))
                   );
                 })
               )
@@ -30646,13 +30887,13 @@
                   h("th", { style: thRightStyle }, "Metres"),
                   h("th", { style: thRightStyle }, "Heures"),
                   h("th", { style: thRightStyle, title: "Metres par heure de foration uniquement" }, "Prod. fo."),
-                  h("th", { style: thRightStyle, title: "Cout des consommables perdus / casses" }, "Consos"),
-                  h("th", { style: thRightStyle, title: "Salaires journaliers cumules des membres d'equipe" }, "Salaires"),
-                  h("th", { style: thRightStyle, title: "Charges patronales (40% des salaires)" }, "Charges 40%"),
-                  h("th", { style: thRightStyle, title: "Quote-part des emprunts au prorata des metres fores. 100% des mensualites du mois sont absorbees ; une machine qui fore plus absorbe plus." }, "Emprunts"),
-                  h("th", { style: thRightStyle, title: "Charges indirectes ventilees au prorata des metres : carburant VL + salaires hors-equipe + charges fixes mensuelles (loyer, electricite, comptable, etc.)" }, "Indirect"),
-                  h("th", { style: thRightStyle, title: "Total : consos + salaires + charges + emprunts + charges indirectes" }, "Cout total"),
-                  h("th", { style: thRightStyle, title: "Cout total / metres fores" }, "Cout / metre")
+                  !voirChiffresSt ? null : h("th", { style: thRightStyle, title: "Cout des consommables perdus / casses" }, "Consos"),
+                  !voirChiffresSt ? null : h("th", { style: thRightStyle, title: "Salaires journaliers cumules des membres d'equipe" }, "Salaires"),
+                  !voirChiffresSt ? null : h("th", { style: thRightStyle, title: "Charges patronales (40% des salaires)" }, "Charges 40%"),
+                  !voirChiffresSt ? null : h("th", { style: thRightStyle, title: "Quote-part des emprunts au prorata des metres fores. 100% des mensualites du mois sont absorbees ; une machine qui fore plus absorbe plus." }, "Emprunts"),
+                  !voirChiffresSt ? null : h("th", { style: thRightStyle, title: "Charges indirectes ventilees au prorata des metres : carburant VL + salaires hors-equipe + charges fixes mensuelles (loyer, electricite, comptable, etc.)" }, "Indirect"),
+                  !voirChiffresSt ? null : h("th", { style: thRightStyle, title: "Total : consos + salaires + charges + emprunts + charges indirectes" }, "Cout total"),
+                  !voirChiffresSt ? null : h("th", { style: thRightStyle, title: "Cout total / metres fores" }, "Cout / metre")
                 )),
                 h("tbody", null, sondeusesDetail.map(function(s) {
                   return h("tr", { key: s.code, style: { borderBottom: "1px solid rgba(255,255,255,0.04)" } },
@@ -30661,19 +30902,20 @@
                     h("td", { style: tdRightStyle }, Math.round(s.metres) + " m"),
                     h("td", { style: tdRightStyle }, s.heures.toFixed(0) + " h"),
                     h("td", { style: Object.assign({}, tdRightStyle, { color: "#86efac" }) }, s.productivite.toFixed(1) + " m/h"),
-                    h("td", { style: tdRightStyle }, Math.round(s.coutConso).toLocaleString("fr-FR")),
-                    h("td", { style: tdRightStyle }, Math.round(s.coutPersonnel).toLocaleString("fr-FR")),
-                    h("td", { style: tdRightStyle }, Math.round(s.coutCharges).toLocaleString("fr-FR")),
-                    h("td", { style: Object.assign({}, tdRightStyle, { color: "#c4b5fd" }) }, Math.round(s.coutEmprunt).toLocaleString("fr-FR")),
-                    h("td", { style: Object.assign({}, tdRightStyle, { color: "#fdba74" }) }, Math.round(s.coutIndirect).toLocaleString("fr-FR")),
-                    h("td", { style: Object.assign({}, tdRightStyle, { fontWeight: 700 }) }, Math.round(s.coutTotal).toLocaleString("fr-FR")),
-                    h("td", { style: Object.assign({}, tdRightStyle, { color: "#fcd34d", fontWeight: 700 }) }, Math.round(s.coutParMetre).toLocaleString("fr-FR") + " /m")
+                    !voirChiffresSt ? null : h("td", { style: tdRightStyle }, Math.round(s.coutConso).toLocaleString("fr-FR")),
+                    !voirChiffresSt ? null : h("td", { style: tdRightStyle }, Math.round(s.coutPersonnel).toLocaleString("fr-FR")),
+                    !voirChiffresSt ? null : h("td", { style: tdRightStyle }, Math.round(s.coutCharges).toLocaleString("fr-FR")),
+                    !voirChiffresSt ? null : h("td", { style: Object.assign({}, tdRightStyle, { color: "#c4b5fd" }) }, Math.round(s.coutEmprunt).toLocaleString("fr-FR")),
+                    !voirChiffresSt ? null : h("td", { style: Object.assign({}, tdRightStyle, { color: "#fdba74" }) }, Math.round(s.coutIndirect).toLocaleString("fr-FR")),
+                    !voirChiffresSt ? null : h("td", { style: Object.assign({}, tdRightStyle, { fontWeight: 700 }) }, Math.round(s.coutTotal).toLocaleString("fr-FR")),
+                    !voirChiffresSt ? null : h("td", { style: Object.assign({}, tdRightStyle, { color: "#fcd34d", fontWeight: 700 }) }, Math.round(s.coutParMetre).toLocaleString("fr-FR") + " /m")
                   );
                 }))
               )
             )
           ),
           // ── Tresorerie previsionnelle - annee calendaire (mois courant a decembre) ──
+          // (masquee pour un compte « sans chiffres » : voir le return null en tete)
           // Encaissements par mois : pour chaque chantier en cours ou a venir, projection
           //   metrage jour par jour (via previsionnelBaseChantierDay + coefDispo historique)
           //   agregee par mois puis multipliee par le prixMetre. + CA activites au prorata.
@@ -30681,6 +30923,7 @@
           //   contrats + charges fixes + emprunts + depenses variables des travaux payes).
           // Solde initial : lu dans parametres.tresorerie_solde_init (defaut 0).
           (function() {
+            if (!voirChiffresSt) return null;
             var now2 = new Date(); now2.setHours(0, 0, 0, 0);
             // Vue n+1 : l'annee N est TOUJOURS calculee d'abord (logique inchangee),
             // puis n+1 est projetee par-dessus et chainee sur le solde de fin d'annee N.
@@ -32488,7 +32731,9 @@
     // ─── Modal d'edition complete d'un releve d'heures (admin) ──────────
     // Permet de modifier TOUS les champs : date, employe (via dropdown personnel),
     // heures, pause, route, eloignement, absence, prime panier, remarques.
-    function ReleveEditModal({ releve, personnelMap, onClose, onSaved }) {
+    // creation = true : « Mon releve d'heures » (Mes demandes) -> INSERT a son
+    // nom (employe verrouille), en attente de validation comme ceux du terrain.
+    function ReleveEditModal({ releve, personnelMap, onClose, onSaved, creation }) {
       var ctx = useAppData();
       var parametres = ctx.parametres || [];
       // Reproduction du strToBigint de l'app Employes (utilise pour hash code -> personnel_id)
@@ -32576,6 +32821,17 @@
           prime_panier: parseInt(f.prime_panier) || 0,
           remarques: f.remarques || null
         };
+        if (creation) {
+          if (!f.heure_debut && !f.absence_type) { setSaving(false); alert("Indique l'heure de debut et de fin (ou une absence)"); return; }
+          payload.source = "app_admin";
+          payload.statut = "en_attente";
+          supabaseFromBrut("releves_heures").insert(payload).select().single().then(function(res) {
+            setSaving(false);
+            if (res.error) { alert("Erreur sauvegarde : " + res.error.message); return; }
+            if (onSaved) onSaved(res.data);
+          });
+          return;
+        }
         supabase.from("releves_heures").update(payload).eq("id", releve.id).select().single().then(function(res) {
           setSaving(false);
           if (res.error) { alert("Erreur sauvegarde : " + res.error.message); return; }
@@ -32587,10 +32843,10 @@
       function row(label, content) {
         return h("div", { style: { marginBottom: 12 } }, h("label", { style: labelS }, label), content);
       }
-      return h(Modal, { title: "Edition releve d'heures #" + releve.id, onClose: onClose, size: 600 },
+      return h(Modal, { title: creation ? "Mon releve d'heures" : "Edition releve d'heures #" + releve.id, onClose: onClose, size: 600 },
         h("div", { className: "grid-2-col-mobile", style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 } },
           row("Date", h("input", { type: "date", style: inputS, value: f.date_releve, onChange: function(e) { upd("date_releve", e.target.value); } })),
-          row("Employe", h("select", { style: inputS, value: f.personnel_id, onChange: function(e) { upd("personnel_id", e.target.value); } },
+          row("Employe", h("select", { style: Object.assign({}, inputS, creation ? { opacity: 0.7, cursor: "not-allowed" } : {}), disabled: !!creation, value: f.personnel_id, onChange: function(e) { upd("personnel_id", e.target.value); } },
             personnel.map(function(p) { return h("option", { key: p.id, value: p.id }, (p.prenom || "") + " " + (p.nom || "")); })
           )),
           row("Sondeuse", h("input", { type: "text", style: inputS, value: f.sondeuse_code, onChange: function(e) { upd("sondeuse_code", e.target.value.toUpperCase()); } })),
@@ -32628,9 +32884,165 @@
         ),
         h("div", { style: { display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 20 } },
           h(Button, { variant: "secondary", onClick: onClose }, "Annuler"),
-          h(Button, { onClick: save, disabled: saving }, saving ? "..." : "Enregistrer")
+          h(Button, { onClick: save, disabled: saving }, saving ? "..." : (creation ? h(IconText, { icon: "send", size: 14 }, "Envoyer") : "Enregistrer"))
         )
       );
+    }
+
+    // ─── « Mes demandes » : releve d'heures, conge, demande d'intervention ────
+    // Pour un compte admin qui a le droit « mes-demandes » (ex. chef de
+    // chantier) : memes lignes que l'app Employes (memes tables, statut en
+    // attente), a son nom (fiche Personnel choisie dans Administration >
+    // Utilisateurs, sinon reliee par son email), puis memes emails via les
+    // endpoints de l'app Employes (JWT du compte, verifie cote serveur).
+    var EMPLOYES_API_DEMANDES = "https://employes-psi.vercel.app";
+    function strToBigintPerso(s) {
+      if (typeof s === "number") return s;
+      if (/^\d+$/.test(String(s))) return parseInt(s, 10);
+      var hh = 0; var str = String(s);
+      for (var i = 0; i < str.length; i++) hh = (hh * 31 + str.charCodeAt(i)) & 0x7fffffff;
+      return hh || 1;
+    }
+    function ficheDemandeur(parametres, ficheCode, email) {
+      try {
+        var row = (parametres || []).find(function(pr) { return pr.categorie === "personnel_data"; });
+        var arr = row && row.valeur ? (typeof row.valeur === "string" ? JSON.parse(row.valeur) : row.valeur) : [];
+        if (!Array.isArray(arr)) return null;
+        var p = null;
+        if (ficheCode) p = arr.find(function(x) { return x && String(x.code) === String(ficheCode); });
+        if (!p && email) p = arr.find(function(x) { return x && x.email && String(x.email).toLowerCase() === String(email).toLowerCase(); });
+        return p ? { id: p.id, code: p.code, prenom: p.prenom || "", nom: p.nom || "", role: p.role || "" } : null;
+      } catch (e) { return null; }
+    }
+    // Email de notification (non bloquant) : memes destinataires que le terrain
+    function notifierDemande(endpoint, corps) {
+      return supabase.auth.getSession().then(function(s) {
+        var tok = s && s.data && s.data.session ? s.data.session.access_token : "";
+        return fetch(EMPLOYES_API_DEMANDES + "/api/" + endpoint, { method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + tok }, body: JSON.stringify(corps) });
+      }).then(function(r) {
+        return r.json().catch(function() { return {}; }).then(function(d) { return { ok: r.ok && d.ok !== false, d: d, err: d.error || ("Erreur " + r.status) }; });
+      }).catch(function(e) { return { ok: false, err: e.message }; });
+    }
+    function FenetreMaDemande(props) {
+      var ctx = useAppData();
+      var moi = ficheDemandeur(ctx.parametres, ctx.ficheDemandes, ctx.userEmail);
+      var fin = function(titre, envoi) {
+        props.onClose();
+        envoi.then(function(r) {
+          if (ctx.showToast) ctx.showToast(r.ok ? titre + " envoye(e)" + (r.d && r.d.destinataires ? " a " + r.d.destinataires + " destinataire(s)" : "") : titre + " enregistre(e), mais l'email n'est pas parti : " + r.err, r.ok ? "success" : "info");
+        });
+      };
+      if (!moi) {
+        return h(Modal, { title: "Mes demandes", onClose: props.onClose, size: 480 },
+          h("div", { style: { fontSize: 13, color: "#cbd5e1", lineHeight: 1.6 } }, "Ta fiche Personnel n'est pas encore reliee a ton compte. Demande a l'administrateur de la choisir dans Administration > Utilisateurs (bloc « Mes demandes »)."),
+          h("div", { style: { display: "flex", justifyContent: "flex-end", marginTop: 16 } }, h(Button, { variant: "secondary", onClick: props.onClose }, "Fermer")));
+      }
+      if (props.type === "releve") {
+        return h(ReleveEditModal, { creation: true, releve: { id: null, personnel_id: moi.id, date_releve: localISODate(), fonction: moi.role || "", prime_panier: 0 }, onClose: props.onClose,
+          onSaved: function(row) { fin("Releve d'heures", notifierDemande("send-releve", { releveIds: [row.id] })); } });
+      }
+      if (props.type === "conge") return h(CongeDemandeModal, { moi: moi, onClose: props.onClose, onSaved: function(row) { fin("Demande de conge", notifierDemande("send-conge", { congeId: row.id })); } });
+      return h(InterventionDemandeModal, { moi: moi, onClose: props.onClose, onSaved: function(row) { fin("Demande d'intervention", notifierDemande("send-intervention", { interventionId: row.id })); } });
+    }
+    // Styles identiques a la fenetre d'edition d'un releve (ReleveEditModal)
+    var DEM_INPUT = { width: "100%", background: "rgba(0,0,0,0.30)", border: "1px solid rgba(255,255,255,0.10)", borderRadius: 8, padding: "8px 10px", color: "#fafafa", fontSize: 13, fontFamily: "inherit" };
+    var DEM_LABEL = { display: "block", fontSize: 11, color: "#a1a1aa", marginBottom: 4, fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5 };
+    function demLigne(label, content) { return h("div", { style: { marginBottom: 12 } }, h("label", { style: DEM_LABEL }, label), content); }
+    function demPour(moi) {
+      return h("div", { style: { display: "flex", alignItems: "center", gap: 8, padding: "8px 12px", marginBottom: 14, borderRadius: 8, background: "rgba(99,102,241,0.08)", border: "1px solid rgba(129,140,248,0.25)", fontSize: 12.5, color: "#c7d2fe" } },
+        h(Icon, { name: "user-round", size: 14, color: "#a5b4fc" }), "Demande au nom de ", h("b", null, (moi.prenom + " " + moi.nom).trim()));
+    }
+    var TYPES_CONGE_DEM = [["paye", "Conges payes"], ["sans_solde", "Conges sans solde"], ["maladie", "Maladie"], ["rtt", "RTT"], ["familial", "Conge familial"], ["recup", "Recuperation"], ["autre", "Autre"]];
+    function CongeDemandeModal(props) {
+      var moi = props.moi;
+      var _f = useState({ type_conge: "", date_debut: "", date_reprise: "", lieu: "", raison: "" }); var f = _f[0], setF = _f[1];
+      var _sig = useState(null); var sig = _sig[0], setSig = _sig[1];
+      var _s = useState(false); var saving = _s[0], setSaving = _s[1];
+      var upd = function(k, v) { setF(function(p) { var n = Object.assign({}, p); n[k] = v; return n; }); };
+      var jours = (function() {
+        if (!f.date_debut || !f.date_reprise) return 0;
+        var a = new Date(f.date_debut + "T00:00:00"), b = new Date(f.date_reprise + "T00:00:00");
+        return Math.round((b.getTime() - a.getTime()) / 86400000);
+      })();
+      var envoyer = function() {
+        if (!f.type_conge) { alert("Choisis le type de conge"); return; }
+        if (!f.date_debut || !f.date_reprise) { alert("Date de debut et date de reprise obligatoires"); return; }
+        if (jours <= 0) { alert("La date de reprise doit etre apres le 1er jour"); return; }
+        if (!sig) { alert("Signature obligatoire"); return; }
+        setSaving(true);
+        var code = strToBigintPerso(moi.code);
+        supabaseFromBrut("demandes_conge").insert({
+          demandeur_id: code, envoye_par_id: code, date_demande: localISODate(), lieu: f.lieu || null, classification: moi.role || null,
+          type_conge: f.type_conge, nombre_jours: jours, date_debut: f.date_debut, date_reprise: f.date_reprise, raison: f.raison || null,
+          signature_employe_png: sig, statut: "en_attente"
+        }).select().single().then(function(res) {
+          setSaving(false);
+          if (res.error) { alert("Erreur sauvegarde : " + res.error.message); return; }
+          props.onSaved(res.data);
+        });
+      };
+      return h(Modal, { title: "Demander un conge", onClose: props.onClose, size: 600 },
+        demPour(moi),
+        h("div", { className: "grid-2-col-mobile", style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 } },
+          demLigne("Type de conge", h("select", { style: DEM_INPUT, value: f.type_conge, onChange: function(e) { upd("type_conge", e.target.value); } },
+            h("option", { value: "" }, "Choisir..."), TYPES_CONGE_DEM.map(function(t) { return h("option", { key: t[0], value: t[0] }, t[1]); }))),
+          demLigne("Lieu", h("input", { type: "text", style: DEM_INPUT, value: f.lieu, placeholder: "Facultatif", onChange: function(e) { upd("lieu", e.target.value); } })),
+          demLigne("Premier jour de conge", h("input", { type: "date", style: DEM_INPUT, value: f.date_debut, onChange: function(e) { upd("date_debut", e.target.value); } })),
+          demLigne("Date de reprise", h("input", { type: "date", style: DEM_INPUT, value: f.date_reprise, onChange: function(e) { upd("date_reprise", e.target.value); } }))),
+        jours > 0 ? h("div", { style: { fontSize: 12, color: "#a5b4fc", margin: "-4px 0 12px" } }, jours + " jour" + (jours > 1 ? "s" : "") + " calendaire" + (jours > 1 ? "s" : "")) : null,
+        demLigne("Raison", h("textarea", { rows: 2, style: Object.assign({}, DEM_INPUT, { resize: "vertical" }), value: f.raison, placeholder: "Facultatif", onChange: function(e) { upd("raison", e.target.value); } })),
+        demLigne("Signature", h(SignaturePad, { onChange: setSig, height: 120 })),
+        h("div", { style: { display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 20 } },
+          h(Button, { variant: "secondary", onClick: props.onClose }, "Annuler"),
+          h(Button, { onClick: envoyer, disabled: saving }, saving ? "..." : h(IconText, { icon: "send", size: 14 }, "Envoyer la demande"))));
+    }
+    var TYPES_PANNE_DEM = [["mecanique", "Mecanique"], ["hydraulique", "Hydraulique"], ["electrique", "Electrique"], ["informatique", "Informatique"], ["autre", "Autre"]];
+    var URGENCES_DEM = [["critique", "Critique - machine immobilisee"], ["elevee", "Elevee - production reduite"], ["normale", "Normale - sous quelques jours"], ["planifiee", "Planifiee - non bloquant"]];
+    function InterventionDemandeModal(props) {
+      var ctx = useAppData();
+      var moi = props.moi;
+      var equipements = (ctx.equipements || []).filter(function(e) { return e && e.Statut !== "Reforme"; }).slice().sort(function(a, b) { return String(a.Nom || "").localeCompare(String(b.Nom || ""), "fr"); });
+      var _f = useState({ equipement_id: "", type_panne: "", urgence: "normale", compteur: "", description: "" }); var f = _f[0], setF = _f[1];
+      var _s = useState(false); var saving = _s[0], setSaving = _s[1];
+      var upd = function(k, v) { setF(function(p) { var n = Object.assign({}, p); n[k] = v; return n; }); };
+      var eq = equipements.find(function(e) { return String(e.Id) === String(f.equipement_id); });
+      var enKm = !!(eq && eq.Categorie === "Vehicule");
+      var envoyer = function() {
+        if (!eq) { alert("Choisis la machine"); return; }
+        if (!f.description.trim()) { alert("Decris le probleme"); return; }
+        setSaving(true);
+        var compteur = f.compteur !== "" ? parseFloat(String(f.compteur).replace(",", ".")) : null;
+        // Meme regle que l'app Employes : chantier de la machine aujourd'hui (best effort)
+        var chantierId = null;
+        try {
+          var auj = localISODate();
+          var aff = (ctx.dbChantierEquipements || []).find(function(ce) { return String(ce.equipementId) === String(eq.Id) && String(ce.dateDebut || "").substring(0, 10) <= auj && (!ce.dateFin || String(ce.dateFin).substring(0, 10) >= auj); });
+          if (aff) chantierId = aff.chantierId || null;
+        } catch (e) {}
+        supabaseFromBrut("demandes_intervention").insert({
+          demandeur_id: strToBigintPerso(moi.code), date_demande: localISODate(), materiel_modele: ((eq.Marque || "") + " " + (eq.Modele || "")).trim() || eq.Nom || null, materiel_no_serie: eq.NumeroSerie || null,
+          immatriculation: eq.Title || null, horametre: compteur != null && !isNaN(compteur) ? compteur : null, equipement_id: eq.Id, chantier_id: chantierId,
+          type_panne: f.type_panne || null, urgence: f.urgence || null, description: f.description.trim(), photos: [], signature_employe_png: null, statut: "soumis"
+        }).select().single().then(function(res) {
+          setSaving(false);
+          if (res.error) { alert("Erreur sauvegarde : " + res.error.message); return; }
+          props.onSaved(res.data);
+        });
+      };
+      return h(Modal, { title: "Demande d'intervention", onClose: props.onClose, size: 600 },
+        demPour(moi),
+        h("div", { className: "grid-2-col-mobile", style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 } },
+          demLigne("Machine", h("select", { style: DEM_INPUT, value: f.equipement_id, onChange: function(e) { upd("equipement_id", e.target.value); } },
+            h("option", { value: "" }, "Choisir..."), equipements.map(function(e) { return h("option", { key: e.Id, value: e.Id }, e.Nom || e.Title || e.Id); }))),
+          demLigne("Type de panne", h("select", { style: DEM_INPUT, value: f.type_panne, onChange: function(e) { upd("type_panne", e.target.value); } },
+            h("option", { value: "" }, "Choisir..."), TYPES_PANNE_DEM.map(function(t) { return h("option", { key: t[0], value: t[0] }, t[1]); }))),
+          demLigne("Urgence", h("select", { style: DEM_INPUT, value: f.urgence, onChange: function(e) { upd("urgence", e.target.value); } },
+            URGENCES_DEM.map(function(t) { return h("option", { key: t[0], value: t[0] }, t[1]); }))),
+          demLigne(enKm ? "Compteur (km)" : "Horametre (h)", h("input", { type: "number", inputMode: "decimal", style: DEM_INPUT, value: f.compteur, placeholder: "Facultatif", onChange: function(e) { upd("compteur", e.target.value); } }))),
+        demLigne("Probleme constate", h("textarea", { rows: 4, style: Object.assign({}, DEM_INPUT, { resize: "vertical" }), value: f.description, placeholder: "Ex : fuite hydraulique sur la tete", onChange: function(e) { upd("description", e.target.value); } })),
+        h("div", { style: { display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 20 } },
+          h(Button, { variant: "secondary", onClick: props.onClose }, "Annuler"),
+          h(Button, { onClick: envoyer, disabled: saving }, saving ? "..." : h(IconText, { icon: "send", size: 14 }, "Envoyer la demande"))));
     }
 
     // ─── Alignement sondages SONDEUR (orig) vs CLIENT (nouv) ─────────────────
@@ -33928,14 +34340,16 @@
       // canEditSoumissions : peut modifier/valider/supprimer dans les soumissions employes.
       // Tout utilisateur qui voit un onglet (= acces a la page) peut y agir.
       // (l'admin a toujours toutes les permissions par defaut)
-      var canEditSoumissions = isAdmin || (allowedPages && allowedPages.indexOf(tab) >= 0);
+      // Lecture seule (Administration > Utilisateurs : Soumissions en « Voir ») : il voit tout, n'agit sur rien
+      var lectureSeule = !!ctx.lectureSeule;
+      var canEditSoumissions = !lectureSeule && (isAdmin || (allowedPages && allowedPages.indexOf(tab) >= 0));
       // Envoi des releves mensuels au client (Validation client) : admin OU
       // permission granulaire cochee dans Administration > Utilisateurs
       // ("Envoi validation client"). Le serveur send-validation-recap applique
       // EXACTEMENT la meme regle (le front ne fait que masquer le bouton).
-      var canEnvoyerValidationCli = isAdmin || (allowedPages && allowedPages.indexOf("envoi-validation-client") >= 0);
+      var canEnvoyerValidationCli = !lectureSeule && (isAdmin || (allowedPages && allowedPages.indexOf("envoi-validation-client") >= 0));
       // Renvoi d'un rapport DEJA SIGNE pour nouvelle signature (case dediee)
-      var canRenvoyerSigne = isAdmin || (allowedPages && allowedPages.indexOf("renvoi-rapport-signe") >= 0);
+      var canRenvoyerSigne = !lectureSeule && (isAdmin || (allowedPages && allowedPages.indexOf("renvoi-rapport-signe") >= 0));
       var _loading = useState(true);
       var loading = _loading[0]; var setLoading = _loading[1];
       var _rels = useState([]);       var rels = _rels[0];         var setRels = _rels[1];
@@ -35161,6 +35575,8 @@
 
       // ── Boutons actions ──
       var actionBtn = function(opts) {
+        // Lecture seule : seuls les boutons de consultation restent (telecharger, voir...)
+        if (lectureSeule && !/^(Telecharger|Voir|Ouvrir|Imprimer|Apercu)/i.test(String(opts.label || ""))) return null;
         var bg = opts.color === "green" ? "linear-gradient(135deg, #22c55e, #16a34a)" :
                  opts.color === "red"   ? "linear-gradient(135deg, #dc2626, #b91c1c)" :
                  opts.color === "indigo"? "linear-gradient(135deg, #6366f1, #8b5cf6)" :
@@ -37247,6 +37663,7 @@
       // (arbitrages jsonb), elle survit a chaque reconstruction du snapshot ;
       // effective dans l'email au prochain envoi/renvoi.
       var posterArbitrage = function(v, payload, okMsg) {
+        if (lectureSeule) return Promise.resolve(); // compte en « Voir » : aucun arbitrage
         return supabase.auth.getSession().then(function(s) {
           var tkn = s && s.data && s.data.session ? s.data.session.access_token : null;
           if (!tkn) { alert("Session expiree, reconnecte-toi."); return; }
@@ -37711,7 +38128,7 @@
                         title: "Afficher la ligne du releve concernee et la decomposition du chiffre corrige",
                         style: { display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10.5, fontWeight: 700, color: "#fde68a" } },
                         h(Icon, { name: ouvert ? "chevron-up" : "eye", size: 11, color: "#fde68a" }), ouvert ? "Masquer" : "Voir la modification"),
-                      h("span", {
+                      lectureSeule ? null : h("span", {
                         onClick: function(ev) { ev.stopPropagation(); arbitrerCorrection(v, cor); },
                         title: "Appliquer la valeur DIRECTEMENT sur le releve, sans modifier le rapport (quand le rapport ne peut pas etre corrige). Effectif au prochain envoi du releve.",
                         style: { display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10.5, fontWeight: 700, color: "#c4b5fd" } },
@@ -37794,7 +38211,7 @@
                     a.motif ? h("span", { style: { fontStyle: "italic", color: "#a1a1aa" } }, "\u00ab " + a.motif + " \u00bb") : null,
                     h("span", { style: { fontSize: 10.5, color: "#71717a" } }, "inscrit sur le releve - le rapport n'est pas modifie"),
                     aReverifier ? h("span", { title: "Ce jour porte aussi une attente journaliere (facturee au jour) : verifier que ces heures ne la comptent pas une 2e fois", style: { fontSize: 10, fontWeight: 800, padding: "1px 8px", borderRadius: 999, background: "rgba(245,158,11,0.15)", border: "1px solid rgba(245,158,11,0.45)", color: "#fde68a" } }, "A reverifier : attente journaliere ce jour") : null,
-                    modifiable ? h("span", {
+                    modifiable && !lectureSeule ? h("span", {
                       onClick: function() { retirerArbitrage(v, a); },
                       style: { marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10.5, fontWeight: 700, color: "#fda4af", cursor: "pointer", whiteSpace: "nowrap" } },
                       h(Icon, { name: "x", size: 11, color: "#fda4af" }), "Retirer") : null
@@ -38823,7 +39240,7 @@
             h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" } },
               // Switch vue (Liste / Recap mensuel) pour Rapports ET Releves
               (tab === "soumissions_rapports" || tab === "soumissions_releves") ? h("div", { className: "scroll-x-mobile", style: { display: "flex", gap: 0, background: "rgba(0,0,0,0.25)", border: "1px solid rgba(255,255,255,0.06)", borderRadius: 999, padding: 2, marginRight: 8, maxWidth: "100%" } },
-                (tab === "soumissions_releves" ? ["liste", "a_verifier", "recap_mensuel"] : ["liste", "recap_mensuel", "validation_client"]).map(function(v) {
+                (tab === "soumissions_releves" ? ["liste", "a_verifier", "recap_mensuel"] : (ctx.voirChiffres === false ? ["liste", "recap_mensuel"] : ["liste", "recap_mensuel", "validation_client"])).map(function(v) {
                   var isRel = tab === "soumissions_releves";
                   var active = isRel ? relevesView === v : rapportsView === v;
                   var label = v === "liste" ? "Liste"
@@ -38888,7 +39305,7 @@
           tab === "soumissions_conges" ? renderConges() :
           tab === "soumissions_commandes" ? renderCommandes() :
           tab === "soumissions_interventions" ? renderInterventions() :
-          tab === "soumissions_rapports" ? (rapportsView === "recap_mensuel" ? renderRapportsRecapMensuel() : rapportsView === "validation_client" ? renderValidationClient() : renderRapports()) :
+          tab === "soumissions_rapports" ? (rapportsView === "recap_mensuel" ? renderRapportsRecapMensuel() : rapportsView === "validation_client" && ctx.voirChiffres !== false ? renderValidationClient() : renderRapports()) :
           h("div", null, "Aucun onglet selectionne.")
         ),
         // Modal d'edition complete d'un releve d'heures (admin)
@@ -44849,7 +45266,7 @@
             h("div", { style: { padding: 12, borderRadius: 14, background: "rgba(10,12,22,.32)", border: "1px solid rgba(255,255,255,.07)", fontSize: 12, color: "#969db1", lineHeight: 1.5 } }, h("b", { style: { display: "block", color: "#f5f4f0", marginBottom: 4 } }, "Lecture seule"), "L'app n'envoie, ne supprime et ne modifie aucun email ; rien n'est copié dans la base."))));
     }
 
-    function Sidebar({ currentPage, onNavigate, userEmail, onLogout, isAdmin, isSecretaire, pendingCount, soumissionsPending, rapportsModifPending, piecesPending, demandesFinPending, empruntsFinProche, alertesSaisiesPending, achatsPrevisionnelsPending, rhSignaturesPending, comptaPending, facturationPending, facturationAllowed, stockAllowed, ticketsPending, tachesPending, allowedPages, isMobile, isOpen, onClose }) {
+    function Sidebar({ currentPage, onNavigate, userEmail, onLogout, isAdmin, isSecretaire, pendingCount, soumissionsPending, rapportsModifPending, piecesPending, demandesFinPending, empruntsFinProche, alertesSaisiesPending, achatsPrevisionnelsPending, rhSignaturesPending, comptaPending, facturationPending, facturationAllowed, stockAllowed, ticketsPending, tachesPending, allowedPages, isMobile, isOpen, onClose, pagesLecture, modeEquipements, mesDemandes, onDemande }) {
       const sections = [
         { name: "Ma journee", pages: [
           { key: "mon-tableau", label: "Mon tableau de bord", lucide: "layout-dashboard" },
@@ -44892,6 +45309,12 @@
           { key: "soumissions", label: "Soumissions employes", lucide: "inbox" },
           { key: "alertes-saisies", label: "Alertes saisies", lucide: "alert-triangle", adminOnly: true },
         ]},
+        // Mes demandes (droit « mes-demandes ») : memes demandes que l'app Employes, a son nom
+        mesDemandes ? { name: "Mes demandes", pages: [
+          { key: "demande-releve", label: "Releve d'heures", lucide: "clock", demande: "releve" },
+          { key: "demande-conge", label: "Conge", lucide: "calendar-days", demande: "conge" },
+          { key: "demande-intervention", label: "Demande d'intervention", lucide: "wrench", demande: "intervention" },
+        ]} : null,
         { name: "Administration", pages: [
           { key: "administration", label: "Administration", lucide: "user-cog" },
         ]},
@@ -44935,8 +45358,10 @@
       // Pour les items externes (link vers autre app), ouvre dans nouvel onglet
       var handleItemClick = function(p) {
         if (p.external) { window.open(p.external, "_blank"); return; }
+        if (p.demande) { if (onDemande) onDemande(p.demande); if (isMobile && onClose) onClose(); return; }
         navigateThenClose(p.key);
       };
+      var pageVisibleMenu = function(p) { if (p.key === "facturation-ext") return facturationAllowed === true; if (p.key === "stock-ext") return stockAllowed === true; if (p.key === "paies-ext") return isAdmin === true; if (p.adminOnly && !isAdmin) return false; if (p.key === "administration") return true; if (p.key === "coffre-rh") return true; if (p.key === "taches" || p.key === "mon-tableau" || p.demande) return true; if (!isAdmin && allowedPages && allowedPages.indexOf(p.key) < 0) return false; return true; };
       return h("div", { style: sidebarStyle },
         h("div", { style: { padding: reduit ? "16px 8px 6px" : "20px 16px" } },
           h("div", { style: { display: "flex", alignItems: "center", gap: reduit ? 10 : 12, flexDirection: reduit ? "column" : "row" } },
@@ -44949,11 +45374,12 @@
           )
         ),
         h("nav", { style: { flex: 1, padding: reduit ? "4px 6px 16px" : "8px 8px 16px", overflowY: "auto", overflowX: "hidden" } },
-          sections.map((section) => h("div", { key: section.name },
+          // Rubrique sans aucune page visible pour ce compte (ex. Finances d'un compte « sans chiffres ») : pas de titre vide
+          sections.filter(Boolean).filter(function(section) { return section.pages.some(pageVisibleMenu); }).map((section) => h("div", { key: section.name },
             reduit
               ? h("div", { title: section.name, style: { borderTop: "1px solid rgba(255,255,255,0.08)", margin: "10px 10px 8px" } })
               : h("div", { style: { fontSize: 10.5, fontWeight: 600, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: 0.6, padding: "16px 14px 8px" } }, section.name),
-            section.pages.filter(function(p) { if (p.key === "facturation-ext") return facturationAllowed === true; if (p.key === "stock-ext") return stockAllowed === true; if (p.key === "paies-ext") return isAdmin === true; if (p.adminOnly && !isAdmin) return false; if (p.key === "administration") return true; if (p.key === "coffre-rh") return true; if (p.key === "taches" || p.key === "mon-tableau") return true; if (!isAdmin && allowedPages && allowedPages.indexOf(p.key) < 0) return false; return true; }).map((p) => {
+            section.pages.filter(pageVisibleMenu).map((p) => {
               var isActive = currentPage === p.key;
               if (reduit) {
                 return h("button", { key: p.key, onClick: () => handleItemClick(p), title: p.label + (p.external ? " (nouvel onglet)" : ""), "aria-label": p.label,
@@ -44981,6 +45407,9 @@
                 onMouseLeave: (e) => { if (!isActive) e.currentTarget.style.background = "transparent"; }
               },
                 h(Icon, { name: p.lucide, size: 16, color: isActive ? "#a5b4fc" : "#71717a" }), p.label,
+                // Droits fins : oeil = lecture seule, cle = interventions + compteur seulement
+                pagesLecture && pagesLecture[p.key] ? h("span", { title: "Lecture seule", style: { marginLeft: "auto", display: "inline-flex", flexShrink: 0 } }, h(Icon, { name: "eye", size: 12, color: "#71717a" })) : null,
+                p.key === "equipements" && modeEquipements === "inter" ? h("span", { title: "Interventions + compteur seulement", style: { marginLeft: "auto", display: "inline-flex", flexShrink: 0 } }, h(Icon, { name: "wrench", size: 12, color: "#71717a" })) : null,
                 p.key === "administration" && isAdmin && (pendingCount > 0 || ticketsPending > 0) ? h("span", { style: { marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 4 } },
                   pendingCount > 0 ? h("span", { style: { background: "linear-gradient(135deg, #f43f5e, #e11d48)", color: "#fff", fontSize: 10.5, fontWeight: 700, padding: "2px 7px", borderRadius: 999, minWidth: 20, textAlign: "center", boxShadow: "0 2px 8px rgba(244, 63, 94, 0.4)" }, title: pendingCount + " validation(s) en attente" }, pendingCount) : null,
                   ticketsPending > 0 ? h("span", { style: { background: "linear-gradient(135deg, #f59e0b, #ea580c)", color: "#fff", fontSize: 10.5, fontWeight: 700, padding: "2px 7px", borderRadius: 999, minWidth: 20, textAlign: "center", boxShadow: "0 2px 8px rgba(245, 158, 11, 0.5)" }, title: ticketsPending + " ticket(s) support ouvert(s) / en cours" }, ticketsPending) : null
@@ -48135,6 +48564,8 @@
       const loadRetryRef = React.useRef(0);
       const [currentPage, setCurrentPage] = useState("statistiques");
       const [pageData, setPageData] = useState(null);
+      // « Mes demandes » (droit mes-demandes) : "releve" | "conge" | "intervention" | null
+      const [demandeOuverte, setDemandeOuverte] = useState(null);
       const [interventions, setInterventions] = useState([]);
       const [equipements, setEquipements] = useState([]);
       const [plans, setPlans] = useState([]);
@@ -49549,10 +49980,26 @@
       } else if (!isAdmin && !currentAppUser) {
         allowedPages = ["accueil"]; // unknown user = accueil only
       }
+      // Droits fins (Administration > Utilisateurs) : pages en lecture seule,
+      // chiffres masques, « Mes demandes ». L'admin voit et modifie tout.
+      var droitsMoi = droitsCompte(!isAdmin && currentAppUser ? currentAppUser.pagesAutorisees : []);
+      var voirChiffres = isAdmin || !droitsMoi.masquerChiffres;
+      if (allowedPages && !voirChiffres) allowedPages = allowedPages.filter(function(k) { return PAGES_CHIFFRES.indexOf(k) < 0; });
+      var pagesLecture = isAdmin ? {} : droitsMoi.lecture;
+      var modeEquipements = isAdmin ? "modifier" : (pagesLecture.equipements ? "voir" : (droitsMoi.inter ? "inter" : "modifier"));
+      // Equipements limite (Voir / Inter.) : la fiche ouvre le detail d'une intervention et
+      // « Nouvelle intervention » -> la page Interventions suit le meme droit que Equipements
+      var interventionsLimitees = false;
+      if (allowedPages && modeEquipements !== "modifier" && allowedPages.indexOf("equipements") >= 0 && allowedPages.indexOf("interventions") < 0) {
+        allowedPages = allowedPages.concat(["interventions"]);
+        interventionsLimitees = true; // ouverte d'office : ni suppression ni validation des demandes sous-traitant
+        if (modeEquipements === "voir") pagesLecture = Object.assign({}, pagesLecture, { interventions: true });
+      }
+      var mesDemandes = !!droitsMoi.mesDemandes;
       // Passerelle Facturation (Cortex) : JAMAIS accordee d'office, meme admin.
       // Seul le compte explicitement coche "facturation-ext" (Administration >
       // Utilisateurs) voit le lien — demande Tomy 2026-09-22.
-      var facturationAllowed = !!(currentAppUser && (currentAppUser.pagesAutorisees || []).indexOf("facturation-ext") >= 0);
+      var facturationAllowed = voirChiffres && !!(currentAppUser && (currentAppUser.pagesAutorisees || []).indexOf("facturation-ext") >= 0);
       // Passerelle Stock (Cortex) : meme doctrine que la Facturation.
       var stockAllowed = !!(currentAppUser && (currentAppUser.pagesAutorisees || []).indexOf("stock-ext") >= 0);
 
@@ -49657,13 +50104,13 @@
           if (frais && frais.valeur) { try { items = JSON.parse(frais.valeur) || []; } catch(e) {} }
           if (items.length === 0) return;
           var inserts = items.map(function(it) { return { categorie: PENDING_ITEM_KEY, valeur: JSON.stringify(it), ordre: 0 }; });
-          supabase.from("parametres").insert(inserts).select().then(function(rIns) {
+          supabaseFromBrut("parametres").insert(inserts).select().then(function(rIns) {
             if (rIns.error || !rIns.data || rIns.data.length !== inserts.length) return; // on laisse l'agregat intact
             rIns.data.forEach(function(d) { parametres.push(d); });
             // Verrou optimiste : on ne vide l'agregat QUE s'il n'a pas bouge
             // depuis la lecture (sinon on ecraserait une soumission arrivee
             // entre-temps - meme famille que la perte D16/D03)
-            supabase.from("parametres").update({ valeur: "[]" }).eq("id", row.id).eq("valeur", frais.valeur).then(function(rUp) {
+            supabaseFromBrut("parametres").update({ valeur: "[]" }).eq("id", row.id).eq("valeur", frais.valeur).then(function(rUp) {
               if (!rUp.error) { row.valeur = "[]"; setPendingValidationsRaw(loadPending()); }
             });
           });
@@ -49674,13 +50121,13 @@
         // Toute operation sur l'ancien format RELIT la liste en base et n'y
         // applique qu'une transformation ciblee : plus jamais d'ecriture d'une
         // copie locale entiere (cause de la perte des soumissions D16/D03).
-        supabase.from("parametres").select("id,valeur").eq("categorie", PENDING_KEY).then(function(res) {
+        supabaseFromBrut("parametres").select("id,valeur").eq("categorie", PENDING_KEY).then(function(res) {
           var row = res.data && res.data[0];
           if (!row) return;
           var list = [];
           if (row.valeur) { try { list = JSON.parse(row.valeur) || []; } catch(e) {} }
           var jsonVal = JSON.stringify(fnListe(list));
-          supabase.from("parametres").update({ valeur: jsonVal }).eq("id", row.id).then(function(r2) {
+          supabaseFromBrut("parametres").update({ valeur: jsonVal }).eq("id", row.id).then(function(r2) {
             if (r2.error) return;
             var rowLocal = parametres.find(function(p) { return p.categorie === PENDING_KEY; });
             if (rowLocal) rowLocal.valeur = jsonVal;
@@ -49691,7 +50138,7 @@
         if (!item) return;
         var rowIds = item._rowIds || (item._rowId ? [item._rowId] : []);
         if (rowIds.length) {
-          supabase.from("parametres").delete().in("id", rowIds).then(function(res) {
+          supabaseFromBrut("parametres").delete().in("id", rowIds).then(function(res) {
             if (res.error) { showToast("Suppression de la soumission non enregistree : " + res.error.message, "error"); return; }
             for (var ri = parametres.length - 1; ri >= 0; ri--) {
               if (rowIds.indexOf(parametres[ri].id) >= 0) parametres.splice(ri, 1);
@@ -49707,15 +50154,15 @@
         // agregee en base (pas la copie locale, qui peut etre perimee) avant d'y
         // ajouter la soumission, pour reduire la fenetre d'ecrasement.
         // Renvoie l'element si enregistre, null sinon.
-        return supabase.from("parametres").select("id,valeur").eq("categorie", PENDING_KEY).then(function(res) {
+        return supabaseFromBrut("parametres").select("id,valeur").eq("categorie", PENDING_KEY).then(function(res) {
           var row = res.data && res.data[0];
           var list = [];
           if (row && row.valeur) { try { list = JSON.parse(row.valeur) || []; } catch(e) {} }
           list = list.concat(item);
           var jsonVal = JSON.stringify(list);
           var p2 = row
-            ? supabase.from("parametres").update({ valeur: jsonVal }).eq("id", row.id)
-            : supabase.from("parametres").insert({ categorie: PENDING_KEY, valeur: jsonVal, ordre: 0 });
+            ? supabaseFromBrut("parametres").update({ valeur: jsonVal }).eq("id", row.id)
+            : supabaseFromBrut("parametres").insert({ categorie: PENDING_KEY, valeur: jsonVal, ordre: 0 });
           return p2.then(function(r2) {
             if (r2.error) { showToast("Soumission NON enregistree : " + r2.error.message, "error"); return null; }
             var rowLocal = parametres.find(function(p) { return p.categorie === PENDING_KEY; });
@@ -49730,15 +50177,17 @@
         var row = parametres.find(function(p) { return p.categorie === VALIDATION_LOG_KEY; });
         var jsonVal = JSON.stringify(newLog.slice(0, 50));
         if (row) {
-          supabase.from("parametres").update({ valeur: jsonVal }).eq("id", row.id).then(function(res) { if (!res.error) row.valeur = jsonVal; });
+          supabaseFromBrut("parametres").update({ valeur: jsonVal }).eq("id", row.id).then(function(res) { if (!res.error) row.valeur = jsonVal; });
         } else {
-          supabase.from("parametres").insert({ categorie: VALIDATION_LOG_KEY, valeur: jsonVal, ordre: 0 }).select().single().then(function(res) { if (!res.error) parametres.push(res.data); });
+          supabaseFromBrut("parametres").insert({ categorie: VALIDATION_LOG_KEY, valeur: jsonVal, ordre: 0 }).select().single().then(function(res) { if (!res.error) parametres.push(res.data); });
         }
       }
 
       function addPendingItem(action, entity, data, originalData) {
         var item = { id: Date.now(), action: action, entity: entity, data: data, originalData: originalData || null, submittedBy: userEmail, submittedAt: new Date().toISOString(), status: "pending" };
-        return supabase.from("parametres").insert({ categorie: PENDING_ITEM_KEY, valeur: JSON.stringify(item), ordre: 0 }).select().single().then(function(res) {
+        // File de validation : client NON filtre (supabaseFromBrut) - un compte en lecture seule
+        // doit pouvoir gerer SES soumissions meme depuis une page « Voir »
+        return supabaseFromBrut("parametres").insert({ categorie: PENDING_ITEM_KEY, valeur: JSON.stringify(item), ordre: 0 }).select().single().then(function(res) {
           if (res.error || !res.data) return legacyAppendPending(item);
           parametres.push(res.data);
           setPendingValidationsRaw(function(prev) { return prev.concat(Object.assign({}, item, { _rowId: res.data.id })); });
@@ -49784,7 +50233,7 @@
           return true;
         };
         if (!rowIdsA.length) return Promise.resolve(fin());
-        return supabase.from("parametres").delete().in("id", rowIdsA).then(function(res) {
+        return supabaseFromBrut("parametres").delete().in("id", rowIdsA).then(function(res) {
           if (res.error) { showToast("Annulation non enregistree : " + res.error.message, "error"); return false; }
           for (var ri = parametres.length - 1; ri >= 0; ri--) { if (rowIdsA.indexOf(parametres[ri].id) >= 0) parametres.splice(ri, 1); }
           return fin();
@@ -49813,7 +50262,7 @@
           // La demande existe-t-elle ENCORE en base ? (annulee depuis un autre
           // poste pendant que cet ecran restait ouvert -> on ne supprime rien)
           var rowIdsV = item._rowIds || (item._rowId ? [item._rowId] : []);
-          promise = (rowIdsV.length ? supabase.from("parametres").select("id").in("id", rowIdsV) : Promise.resolve({ data: [{ id: 0 }] })).then(function(rc) {
+          promise = (rowIdsV.length ? supabaseFromBrut("parametres").select("id").in("id", rowIdsV) : Promise.resolve({ data: [{ id: 0 }] })).then(function(rc) {
             if (rc.error) throw rc.error;
             if (!rc.data || !rc.data.length) { var eD = new Error("demande disparue"); eD.demandeDisparue = true; throw eD; }
             return supprimerTacheValidee(item.data.Id);
@@ -49885,7 +50334,7 @@
         if (item._rowId) {
           var stored = Object.assign({}, updated); delete stored._rowId;
           var jsonVal = JSON.stringify(stored);
-          supabase.from("parametres").update({ valeur: jsonVal }).eq("id", item._rowId).then(function(res) {
+          supabaseFromBrut("parametres").update({ valeur: jsonVal }).eq("id", item._rowId).then(function(res) {
             if (!res.error) { var rowP = parametres.find(function(p) { return p.id === item._rowId; }); if (rowP) rowP.valeur = jsonVal; }
           });
         } else {
@@ -50035,6 +50484,8 @@
       const contextValue = {
         interventions, equipements, plans, pieces, releves, piecesEquipements, parametres, setParametres,
         isAdmin, isSecretaire, isRH, userEmail, pendingValidations, validationLog, allowedPages,
+        // Droits fins : lectureSeule passe a true DANS une LectureSeuleZone
+        voirChiffres, pagesLecture, modeEquipements, interventionsLimitees: interventionsLimitees, mesDemandes, ficheDemandes: droitsMoi.fiche, lectureSeule: false,
         dbChantiers, setDbChantiers, dbSaisies: dbSaisiesEffective, setDbSaisies,
         dbDeclarations, setDbDeclarations, dbRenouvellements, setDbRenouvellements,
         dbAppUsers, setDbAppUsers, dbAffectations, setDbAffectations, dbPaliers, setDbPaliers,
@@ -50128,7 +50579,21 @@
         return out;
       };
 
+      // Page affichee, enveloppee si le compte l'a en lecture seule (« Voir »)
+      // ou en « Interventions + compteur » (Equipements) : MEME ecran que l'admin.
       const renderPage = () => {
+        var ecran = renderPageBrut();
+        if (isAdmin) return ecran;
+        var pageLue = currentPage === "fiche-equipement" ? "equipements" : currentPage;
+        if (pagesLecture[pageLue] && (!allowedPages || allowedPages.indexOf(pageLue) >= 0)) {
+          return h(LectureSeuleZone, { key: "lecture-" + pageLue, page: pageLue }, ecran);
+        }
+        if (modeEquipements === "inter" && pageLue === "equipements") {
+          return h(React.Fragment, null, h(BandeauLectureSeule, { icon: "wrench" }, "Tu peux creer des interventions et saisir le compteur. Le reste de la fiche est en lecture seule."), ecran);
+        }
+        return ecran;
+      };
+      const renderPageBrut = () => {
         // Check page access for non-admins
         // Taches + Mon tableau de bord : ouverts a tout compte connecte
         if (currentPage === "taches") return h(EcranTaches, { key: "taches-" + JSON.stringify(pageData || {}), onNavigate: navigate, initial: pageData });
@@ -50192,7 +50657,7 @@
         h("div", { style: { display: "flex", height: bpInfo.isMobile ? "auto" : "100dvh", minHeight: "100dvh", overflow: bpInfo.isMobile ? "visible" : "hidden", background: "transparent", fontFamily: "'Inter', system-ui, -apple-system, sans-serif", position: "relative", zIndex: 1 } },
           // Overlay derriere le drawer mobile (clic ferme)
           bpInfo.isMobile && sidebarOpen ? h("div", { onClick: function() { setSidebarOpen(false); }, style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", backdropFilter: "blur(4px)", zIndex: 998 } }) : null,
-          h(Sidebar, { currentPage, onNavigate: navigate, userEmail: session.user && session.user.email, onLogout: logout, isAdmin, isSecretaire, pendingCount: pendingValidations.filter(function(p) { return p.entity !== "tache" || estValideurSuppr; }).length, soumissionsPending: soumissionsPendingCount, rapportsModifPending: (dbRapportsForage || []).filter(function(r) { return r.statut === "demande_modification"; }).length, piecesPending: piecesPendingCount, demandesFinPending: (function() { var u = session.user && session.user.email; return (dbDemandesFin || []).filter(function(d) { return (isAdmin || d.demandeurEmail === u) && (d.statut === "soumise" || (d.statut === "info_demandee" && (isAdmin || d.demandeurEmail === u))); }).length; }()), empruntsFinProche: countEmpruntsFinProche(dbEmprunts), alertesSaisiesPending: (alertesSaisies && alertesSaisies.count) || 0, achatsPrevisionnelsPending: achatsPrevisionnelsPending, rhSignaturesPending: rhSignaturesPending, comptaPending: comptaPending, facturationPending: facturationPending, facturationAllowed: facturationAllowed, stockAllowed: stockAllowed, ticketsPending: ticketsPending, tachesPending: tachesPendingCount, allowedPages: allowedPages, isMobile: bpInfo.isMobile, isOpen: sidebarOpen, onClose: function() { setSidebarOpen(false); } }),
+          h(Sidebar, { currentPage, onNavigate: navigate, userEmail: session.user && session.user.email, onLogout: logout, isAdmin, isSecretaire, pendingCount: pendingValidations.filter(function(p) { return p.entity !== "tache" || estValideurSuppr; }).length, soumissionsPending: soumissionsPendingCount, rapportsModifPending: (dbRapportsForage || []).filter(function(r) { return r.statut === "demande_modification"; }).length, piecesPending: piecesPendingCount, demandesFinPending: (function() { var u = session.user && session.user.email; return (dbDemandesFin || []).filter(function(d) { return (isAdmin || d.demandeurEmail === u) && (d.statut === "soumise" || (d.statut === "info_demandee" && (isAdmin || d.demandeurEmail === u))); }).length; }()), empruntsFinProche: countEmpruntsFinProche(dbEmprunts), alertesSaisiesPending: (alertesSaisies && alertesSaisies.count) || 0, achatsPrevisionnelsPending: achatsPrevisionnelsPending, rhSignaturesPending: rhSignaturesPending, comptaPending: comptaPending, facturationPending: facturationPending, facturationAllowed: facturationAllowed, stockAllowed: stockAllowed, ticketsPending: ticketsPending, tachesPending: tachesPendingCount, allowedPages: allowedPages, isMobile: bpInfo.isMobile, isOpen: sidebarOpen, onClose: function() { setSidebarOpen(false); }, pagesLecture: pagesLecture, modeEquipements: modeEquipements, mesDemandes: mesDemandes, onDemande: function(t) { setDemandeOuverte(t); } }),
           h("div", { ref: mainScrollRef, style: { flex: 1, padding: mainPadding, overflowY: bpInfo.isMobile ? "visible" : "auto", maxHeight: bpInfo.isMobile ? "none" : "100dvh", position: "relative", width: "100%", minWidth: 0 } },
             // Bouton hamburger sur mobile (en haut a gauche, fixed)
             bpInfo.isMobile ? h("button", { onClick: function() { setSidebarOpen(true); }, "aria-label": "Ouvrir le menu", style: { position: "fixed", top: "calc(12px + env(safe-area-inset-top))", left: "calc(12px + env(safe-area-inset-left))", width: 40, height: 40, padding: 0, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(36, 40, 60, 0.85)", backdropFilter: "blur(12px)", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 10, color: "#fafafa", cursor: "pointer", zIndex: 997, boxShadow: "0 4px 12px rgba(0,0,0,0.4)" } }, h(Icon, { name: "menu", size: 20, color: "#fafafa" })) : null,
@@ -50208,6 +50673,7 @@
             ) : null,
             !isAdmin && (pendingValidations.filter(function(p) { return p.submittedBy === userEmail; }).length > 0 || validationLog.filter(function(l) { return l.submittedBy === userEmail; }).length > 0) && h(PendingBannerUser, { pendingValidations: pendingValidations, userEmail: userEmail, updatePendingItem: contextValue.updatePendingItem, deletePendingItem: contextValue.deletePendingItem }),
             renderPage()),
+          mesDemandes && demandeOuverte ? h(FenetreMaDemande, { type: demandeOuverte, onClose: function() { setDemandeOuverte(null); } }) : null,
           h(Toast, { message: toast.message, type: toast.type })));
     }
 
