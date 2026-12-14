@@ -1697,6 +1697,76 @@
     // Inputs : site (string), periodStart/End (Date), deps :
     //   { chantiers, chantiersBySite, chantierToSite, paliers, affectations, saisies,
     //     personnel, releves, rapportsForage }
+    // ── DELEGATION CE / DP et METRES (Tomy 2026-12-15) ──
+    // Un jour de delegation pointe au releve d'heures (absence "delegation", membres CE/DP)
+    // compte pour les metres comme un jour avec son equipe : si l'elu ne figure dans AUCUN
+    // rapport de forage ce jour-la, il est ajoute - en memoire seulement, jamais en base - a
+    // l'equipe du rapport de SA machine (sondeuse du releve), celui au plus grand metrage.
+    // Sans rapport de sa machine ce jour (machine a l'arret, vendredi...) : rien, le jour reste
+    // ignore comme pour toute l'equipe. Un elu deja present dans un rapport : le rapport fait foi.
+    // Utilise par le planning employes, l'ecran Primes (metrage + primes) et le paquet paie.
+    function estReleveDelegation(r) {
+      var t = String((r && r.absence_type) || "").toLowerCase().trim();
+      return t === "delegation" || t === "délégation";
+    }
+    function rapportsAvecDelegations(rapports, releves, personnel) {
+      rapports = rapports || [];
+      var rels = (releves || []).filter(function(r) {
+        return r && String(r.statut || "") !== "refuse" && estReleveDelegation(r) && r.sondeuse_code && r.date_releve && r.personnel_id != null;
+      });
+      if (rels.length === 0) return rapports;
+      function hashCode(s) {
+        if (typeof s === "number") return s;
+        if (/^\d+$/.test(String(s))) return parseInt(s, 10);
+        var hx = 0; var str = String(s);
+        for (var i = 0; i < str.length; i++) hx = (hx * 31 + str.charCodeAt(i)) & 0x7fffffff;
+        return hx || 1;
+      }
+      function nk(nm) { return String(nm || "").toLowerCase().trim().split(/\s+/).filter(Boolean).sort().join(" "); }
+      // personnel_id du releve = hash du CODE fiche (repli : id numerique)
+      var parPid = {};
+      (personnel || []).forEach(function(p) { if (p && p.id != null) parPid[String(p.id)] = p; });
+      (personnel || []).forEach(function(p) { if (p && p.code) parPid[String(hashCode(p.code))] = p; });
+      var presents = {};   // date -> { "c:code" / "n:nom canonique" : true }
+      var meilleur = {};   // "date|SONDEUSE" -> index du rapport envoye au plus grand metrage
+      rapports.forEach(function(r, i) {
+        if (!r || r.statut === "brouillon" || !r.date_rapport) return;
+        var d = String(r.date_rapport).substring(0, 10);
+        (r.equipe || []).forEach(function(m) {
+          if (!m) return;
+          if (!presents[d]) presents[d] = {};
+          if (m.id) presents[d]["c:" + String(m.id)] = true;
+          if (m.nom) presents[d]["n:" + nk(m.nom)] = true;
+        });
+        if (!r.sondeuse_code) return;
+        var k = d + "|" + String(r.sondeuse_code).toUpperCase().trim();
+        var cur = meilleur[k];
+        if (cur === undefined || (parseFloat(r.total_metres) || 0) > (parseFloat(rapports[cur].total_metres) || 0)) meilleur[k] = i;
+      });
+      var ajouts = {};
+      rels.forEach(function(r) {
+        var p = parPid[String(r.personnel_id)];
+        if (!p) return;
+        var d = String(r.date_releve).substring(0, 10);
+        var nomP = ((p.prenom || "") + " " + (p.nom || "")).trim();
+        var pr = presents[d] || {};
+        if ((p.code && pr["c:" + String(p.code)]) || (nomP && pr["n:" + nk(nomP)])) return;
+        var idx = meilleur[d + "|" + String(r.sondeuse_code).toUpperCase().trim()];
+        if (idx === undefined) return;
+        if (!ajouts[idx]) ajouts[idx] = [];
+        ajouts[idx].push({ id: p.code || null, nom: nomP, delegation: true });
+        if (!presents[d]) presents[d] = {};
+        if (p.code) presents[d]["c:" + String(p.code)] = true;
+        if (nomP) presents[d]["n:" + nk(nomP)] = true;
+      });
+      if (Object.keys(ajouts).length === 0) return rapports;
+      return rapports.map(function(r, i) {
+        if (!ajouts[i]) return r;
+        var c = Object.assign({}, r);
+        c.equipe = (Array.isArray(r.equipe) ? r.equipe : []).concat(ajouts[i]);
+        return c;
+      });
+    }
     function calcPrimesForSiteHelper(site, periodStart, periodEnd, deps) {
       // Garde-fou (audit mineur 9) : sans debut de periode (Stats 'all'), les
       // boucles jour-par-jour partiraient de 1970 (gel ecran). Borne : 1 an.
@@ -1716,7 +1786,8 @@
       var affectations = deps.affectations || [];
       var personnel = deps.personnel || [];
       var releves = deps.releves || [];
-      var rapportsCtx = deps.rapportsForage || [];
+      // Jours de delegation CE/DP du releve d'heures : l'elu rejoint l'equipe du rapport de sa machine
+      var rapportsCtx = rapportsAvecDelegations(deps.rapportsForage || [], deps.relevesDelegation || [], deps.personnel || []);
       var chantierToSite = deps.chantierToSite || {};
 
       function isDateInPeriodFn(dateStr, start, end) {
@@ -2420,7 +2491,8 @@
       (deps.chantiers || []).forEach(function(c) { if (c && c.id != null) chantierToSite[c.id] = c.site || ""; });
       var depsPrimes = { chantiers: deps.chantiers || [], chantiersBySite: chantiersBySite, chantierToSite: chantierToSite,
         paliers: deps.paliers || [], affectations: affectations, saisies: deps.saisies || {},
-        personnel: personnel, releves: deps.relevesJourn || [], rapportsForage: deps.rapportsForage || [] };
+        personnel: personnel, releves: deps.relevesJourn || [], rapportsForage: deps.rapportsForage || [],
+        relevesDelegation: deps.relevesHeures || [] };
       var primesParId = {};
       getAvailableSites(deps.paliers || []).forEach(function(site) {
         calcPrimesForSiteHelper(site, boundsPrimes.start, boundsPrimes.end, depsPrimes).forEach(function(row) {
@@ -23106,7 +23178,7 @@
       useEffect(function() {
         var cancelled = false;
         fetchAllRows(function() { return supabase.from("releves_heures")
-          .select("id,personnel_id,date_releve,total_minutes,pause_dejeuner,statut")
+          .select("id,personnel_id,date_releve,sondeuse_code,absence_type,total_minutes,pause_dejeuner,statut")
           .ilike("absence_type", "d_l_gation")
           .gte("date_releve", moisDebPe).lte("date_releve", moisFinPe).order("id"); })
           .then(function(res) {
@@ -23208,7 +23280,9 @@
         return npPersoCedeAuRapport(tjLigne, chantierIdLigne, dateStr, chRapPe ? chRapPe.site : "", saisiesPe, chantiers);
       }
       var rapportCoverPe = {};
-      (ctx.dbRapportsForage || []).forEach(function(r) {
+      // + elus CE/DP en delegation (releve d'heures) absents des rapports : equipe du rapport
+      //   de leur machine, comme pour les primes (rapportsAvecDelegations)
+      rapportsAvecDelegations(ctx.dbRapportsForage || [], delegRelsPe, personnel).forEach(function(r) {
         if (!r.date_rapport || !Array.isArray(r.equipe) || r.equipe.length === 0) return;
         // Un rapport BROUILLON (jamais soumis) ne doit pas peindre le planning.
         if (r.statut === "brouillon") return;
@@ -23257,7 +23331,7 @@
           // reste (NP affiche, moyenne creditee) - comme avant la regle.
           var tjAffPe = existingAff ? (existingAff.typeJour || "travail") : null;
           if (existingAff && tjAffPe !== "ferie" && tjAffPe !== "travail" && !npPersoCedePe(tjAffPe, existingAff.chantierId, chId, d)) return;
-          affMap[key] = { chantierId: chId, typeJour: "travail", auto: true, fromRapport: true };
+          affMap[key] = { chantierId: chId, typeJour: "travail", auto: true, fromRapport: true, viaDelegation: !!m.delegation };
         });
       });
 
@@ -23786,7 +23860,7 @@
                       var affTipPe = affMap[emp.id + "-" + dateStr];
                       var nomChTip = getChantierTitre(currentVal);
                       tip = (isEvt && evtInfo ? (evtInfo.label || currentType) + " - " : "") + nomChTip
-                        + (affTipPe && affTipPe.fromRapport ? " (deduit du rapport de forage)" : "");
+                        + (affTipPe && affTipPe.fromRapport ? (affTipPe.viaDelegation ? " (delegation : metres de l'equipe de sa machine)" : " (deduit du rapport de forage)") : "");
                     }
                     // ── Hors periode de contrat : "non productif" automatique ──
                     // (embauche future ou contrat termine, case vide uniquement)
@@ -25754,6 +25828,23 @@
       });
       var releves = ctx.dbRelevesJourn || [];
       var equipementsList = ctx.equipements || [];
+      // Delegations CE / DP du releve d'heures (peu de lignes : toutes chargees) : l'elu absent
+      // des rapports ce jour-la rejoint l'equipe du rapport de sa machine pour les metres
+      var _delegPr = useState([]);
+      var delegRelsPr = _delegPr[0]; var setDelegRelsPr = _delegPr[1];
+      useEffect(function() {
+        var cancelled = false;
+        fetchAllRows(function() { return supabase.from("releves_heures")
+          .select("id,personnel_id,date_releve,sondeuse_code,absence_type,statut")
+          .ilike("absence_type", "d_l_gation").order("id"); })
+          .then(function(res) {
+            if (cancelled) return;
+            if (res.error) { console.warn("[primes-delegation]", res.error.message); return; }
+            setDelegRelsPr(res.data || []);
+          });
+        return function() { cancelled = true; };
+      }, []);
+      var rapportsPrimesPr = rapportsAvecDelegations(ctx.dbRapportsForage || [], delegRelsPr, personnelAll);
 
       var _selectedSite = useState("");
       var selectedSite = _selectedSite[0]; var setSelectedSite = _selectedSite[1];
@@ -25895,7 +25986,7 @@
         // Regle de rattrapage (conge/panne/etc.) : on prend le metrage de la DERNIERE machine
         // sur laquelle l'employe a travaille avant (ou pendant) ce jour, et on le plafonne
         // a moyenne_jour_site. Si l'employe n'a pas de machine identifiable -> fallback siteMoyenne.
-        var rapportsCtx = ctx.dbRapportsForage || [];
+        var rapportsCtx = rapportsPrimesPr; // rapports + elus en delegation (releve d'heures)
         var rapportByMachineDate = {};
         var rapportNpByMachineDate = {};
         // Mapping code court -> personnel_id (pour matcher m.id des rapports)
@@ -26797,7 +26888,7 @@
         ),
         // Onglet Metrage : matrice sondeurs x jours, groupee par site
         primesTab === "metrage" ? h(MetrageView, {
-          rapports: ctx.dbRapportsForage || [],
+          rapports: rapportsPrimesPr,
           chantiers: chantiers,
           chantiersBySite: chantiersBySite,
           period: currentPeriod,
