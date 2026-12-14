@@ -23098,6 +23098,52 @@
         return m ? (m[dateStr] || null) : null;
       }
 
+      // ── Delegation CE / DP lue dans les RELEVES D'HEURES du mois (absence "delegation",
+      //    membres CE/DP seulement) : pastille "D" sur la case du jour + total d'heures du
+      //    mois a cote du nom. Heures hors pause, comme dans le paquet Cortex-Paies.
+      var _delegPe = useState([]);
+      var delegRelsPe = _delegPe[0]; var setDelegRelsPe = _delegPe[1];
+      useEffect(function() {
+        var cancelled = false;
+        fetchAllRows(function() { return supabase.from("releves_heures")
+          .select("id,personnel_id,date_releve,total_minutes,pause_dejeuner,statut")
+          .ilike("absence_type", "d_l_gation")
+          .gte("date_releve", moisDebPe).lte("date_releve", moisFinPe).order("id"); })
+          .then(function(res) {
+            if (cancelled) return;
+            if (res.error) { console.warn("[planning-delegation]", res.error.message); return; }
+            setDelegRelsPe((res.data || []).filter(function(r) { return String(r.statut || "") !== "refuse"; }));
+          });
+        return function() { cancelled = true; };
+      }, [moisDebPe]);
+      // personnel_id du releve = hash du CODE fiche (repli : id numerique) -> emp.id
+      var delegParEmpPe = {};
+      (function() {
+        var versEmp = {};
+        (personnel || []).forEach(function(p) { if (p && p.id != null) versEmp[String(p.id)] = p.id; });
+        (personnel || []).forEach(function(p) { if (p && p.code && p.id != null) versEmp[String(_strToBigintPe(p.code))] = p.id; });
+        (delegRelsPe || []).forEach(function(r) {
+          var empId = versEmp[String(r.personnel_id)];
+          if (empId == null) return;
+          var ds = String(r.date_releve || "").substring(0, 10);
+          var totM = parseInt(r.total_minutes) || 0;
+          var pM = 0;
+          var pp = String(r.pause_dejeuner || "").split(":");
+          if (pp.length >= 2) pM = (parseInt(pp[0]) || 0) * 60 + (parseInt(pp[1]) || 0);
+          if (!delegParEmpPe[empId]) delegParEmpPe[empId] = { jours: {}, totalH: 0, nbJours: 0 };
+          var hJ = Math.max(0, (totM - pM) / 60);
+          var dj = delegParEmpPe[empId];
+          if (dj.jours[ds] === undefined) dj.nbJours += 1;
+          dj.jours[ds] = (dj.jours[ds] || 0) + hJ;
+          dj.totalH += hJ;
+        });
+      })();
+      function fmtHeuresPe(hD) {
+        var mn = Math.round((hD || 0) * 60);
+        var rest = mn % 60;
+        return Math.floor(mn / 60) + "h" + (rest ? (rest < 10 ? "0" : "") + rest : "");
+      }
+
       // ── Fenetre de contrat : AVANT la date d'embauche (ou apres la fin de
       //    contrat), l'employe apparait "non productif" au calendrier et ses
       //    cases ne sont pas peignables (il n'est pas encore/plus sous contrat).
@@ -23679,7 +23725,12 @@
                       h("div", { style: { width: 28, height: 28, borderRadius: "50%", background: "linear-gradient(135deg, #6366f1 0%, #818cf8 100%)", color: "white", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 10, fontWeight: 700, flexShrink: 0, boxShadow: "0 4px 12px rgba(99,102,241,0.3)" } },
                         (emp.prenom ? emp.prenom.charAt(0) : "") + (emp.nom ? emp.nom.charAt(0) : "")
                       ),
-                      (emp.prenom || "") + " " + (emp.nom || "")
+                      (emp.prenom || "") + " " + (emp.nom || ""),
+                      // Total des heures de delegation CE / DP du mois (releves d'heures)
+                      delegParEmpPe[emp.id] ? h("span", {
+                        title: "Delegation CE / DP ce mois : " + fmtHeuresPe(delegParEmpPe[emp.id].totalH) + " sur " + delegParEmpPe[emp.id].nbJours + " jour(s) (releves d'heures)",
+                        style: { fontSize: 10, fontWeight: 700, color: "#ddd6fe", background: "rgba(124,58,237,0.30)", border: "1px solid rgba(167,139,250,0.55)", borderRadius: 6, padding: "1px 6px" }
+                      }, "Deleg. " + fmtHeuresPe(delegParEmpPe[emp.id].totalH)) : null
                     )
                   ),
                   Array.apply(null, Array(daysInMonth)).map(function(_, i) {
@@ -23754,6 +23805,27 @@
                       contenu = "NP";
                       tip = libelleHorsContratPe(emp, dateStr, hcPe);
                     }
+                    // ── Delegation CE / DP du jour (releve d'heures) ──
+                    // Case libre : case violette "D" ; case deja occupee (chantier,
+                    // evenement, conge) : pastille "D" en bas a droite.
+                    var delegJourPe = delegParEmpPe[emp.id] ? delegParEmpPe[emp.id].jours[dateStr] : undefined;
+                    var aDelegPe = delegJourPe !== undefined;
+                    var badgeDelegPe = false;
+                    if (aDelegPe) {
+                      var tipDel = "Delegation CE / DP : " + (delegJourPe > 0 ? fmtHeuresPe(delegJourPe) : "heures non saisies") + " (releve d'heures)";
+                      if (!cellColor && !cgInfo) {
+                        cellStyle.background = "#7c3aed";
+                        cellStyle.opacity = 1;
+                        cellStyle.fontSize = 9;
+                        cellStyle.color = "white";
+                        cellStyle.boxShadow = "0 1px 3px rgba(124,58,237,0.4)";
+                        contenu = "D";
+                        tip = tipDel;
+                      } else {
+                        badgeDelegPe = true;
+                        tip = (tip ? tip + " - " : "") + tipDel;
+                      }
+                    }
 
                     return h("td", {
                       key: d,
@@ -23770,7 +23842,8 @@
                     },
                       h("div", { style: cellStyle, title: tip },
                         contenu,
-                        enConflit ? h("span", { style: { position: "absolute", top: -4, right: -3, width: 12, height: 12, borderRadius: "50%", background: "#f59e0b", color: "#111827", fontSize: 9, fontWeight: 900, display: "flex", alignItems: "center", justifyContent: "center", lineHeight: 1 } }, "!") : null
+                        enConflit ? h("span", { style: { position: "absolute", top: -4, right: -3, width: 12, height: 12, borderRadius: "50%", background: "#f59e0b", color: "#111827", fontSize: 9, fontWeight: 900, display: "flex", alignItems: "center", justifyContent: "center", lineHeight: 1 } }, "!") : null,
+                        badgeDelegPe ? h("span", { style: { position: "absolute", bottom: -4, right: -3, width: 12, height: 12, borderRadius: "50%", background: "#7c3aed", border: "1px solid #ddd6fe", color: "white", fontSize: 8, fontWeight: 900, display: "flex", alignItems: "center", justifyContent: "center", lineHeight: 1 } }, "D") : null
                       )
                     );
                   })
