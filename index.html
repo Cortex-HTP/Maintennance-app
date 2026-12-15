@@ -1709,6 +1709,31 @@
       var t = String((r && r.absence_type) || "").toLowerCase().trim();
       return t === "delegation" || t === "délégation";
     }
+    // ── Mandats de representant du personnel (fiche employe, cumulables) et credit
+    // MENSUEL d'heures de delegation du Code du travail NC (Livre 3, MAJ 12/06/2026).
+    // Miroir : HEURES_MANDAT_RP de l'API personnel-list de l'APP Employes (qui bloque
+    // l'envoi d'un releve au-dela du credit du mois calendaire).
+    var MANDATS_RP = [
+      { k: "dp", l: "Delegue du personnel titulaire", r: "art. Lp. 341-47", h: 15 },
+      { k: "dpce", l: "DP qui exerce les attributions du CE (pas de CE elu)", r: "art. Lp. 341-48 - s'ajoute", h: 20 },
+      { k: "ce", l: "Membre titulaire du comite d'entreprise", r: "art. Lp. 342-76", h: 20 },
+      { k: "ds", l: "Delegue syndical", r: "art. Lp. 323-35 - entreprise de 50 a 150 salaries", h: 10 }
+    ];
+    // Ancienne fiche cochee "CE / DP" (mandatCeDp sans mandatsRp) = DP titulaire
+    function mandatsRpDe(emp) {
+      if (!emp) return [];
+      var liste = Array.isArray(emp.mandatsRp) ? emp.mandatsRp : (emp.mandatCeDp ? ["dp"] : []);
+      var out = [];
+      liste.forEach(function(k) {
+        if (out.indexOf(k) >= 0) return;
+        if (MANDATS_RP.some(function(m) { return m.k === k; })) out.push(k);
+      });
+      return out;
+    }
+    function quotaDelegationH(emp) {
+      var ks = mandatsRpDe(emp);
+      return MANDATS_RP.reduce(function(t, m) { return t + (ks.indexOf(m.k) >= 0 ? m.h : 0); }, 0);
+    }
     function rapportsAvecDelegations(rapports, releves, personnel) {
       rapports = rapports || [];
       var rels = (releves || []).filter(function(r) {
@@ -12359,10 +12384,11 @@
       var _code = useState(editItem && editItem.code ? editItem.code : "");
       // Sous-traitant mecanicien : flag distinct (le role peut aussi etre "Mecanicien" interne salarie)
       var _roleMec = useState(editItem ? !!editItem.roleMecanicien : false);
-      // Membre du CE / delegue du personnel : seul a pouvoir declarer des heures
-      // de delegation dans le releve d'heures de l'APP Employes (personnel-list
-      // renvoie ce drapeau sous le nom ceDp)
-      var _mandatCeDp = useState(editItem ? !!editItem.mandatCeDp : false);
+      // Mandats de representant du personnel (cumulables, cf. MANDATS_RP) : seuls
+      // ces salaries declarent des heures de delegation dans le releve d'heures de
+      // l'APP Employes, dans la limite du credit mensuel des mandats (personnel-list
+      // renvoie ceDp + ceDpQuotaH). mandatCeDp reste ecrit pour compatibilite.
+      var _mandatsRp = useState(mandatsRpDe(editItem));
       var _tauxHoraire = useState(editItem && editItem.tauxHoraire ? String(editItem.tauxHoraire) : "");
       // Liste optionnelle de taux nommes [{label, taux}] pour les mecaniciens qui
       // facturent differemment selon la prestation (Diagnostic vs Mecanique lourde, etc.).
@@ -12434,7 +12460,8 @@
           pin: _pin[0] || "",
           accesAppEmploye: !!_acces[0],
           roleMecanicien: !!_roleMec[0],
-          mandatCeDp: !!_mandatCeDp[0],
+          mandatsRp: _mandatsRp[0].slice(),
+          mandatCeDp: _mandatsRp[0].length > 0,
           lieuNaissance: String(_lieuNaissance[0] || "").trim(),
           nationalite: String(_nationalite[0] || "").trim(),
           adresse: String(_adresse[0] || "").trim(),
@@ -12556,10 +12583,34 @@
             h(Icon, { name: "alert-triangle", size: 13, color: "#fde68a", style: { marginTop: 2 } }),
             h("span", null, h("strong", null, "Important : "), "Sans cette case cochee, l'employe n'apparaitra PAS dans l'app Employes (saisie rapports / heures). Coche uniquement pour les sondeurs et chauffeurs terrain.")
           ),
-          // Mandat CE / DP : ouvre l'absence "Delegation" dans son releve d'heures
-          h("label", { style: { display: "flex", alignItems: "center", gap: 10, padding: "8px 12px", background: "rgba(0,0,0,0.20)", border: "1px solid " + (_mandatCeDp[0] ? "rgba(167,139,250,0.50)" : "rgba(255,255,255,0.07)"), borderRadius: 8, cursor: "pointer", marginTop: 12 } },
-            h("input", { type: "checkbox", checked: _mandatCeDp[0], onChange: function(e) { _mandatCeDp[1](e.target.checked); }, style: { accentColor: "#a78bfa" } }),
-            h("span", { style: { fontSize: 13, fontWeight: 600, color: _mandatCeDp[0] ? "#e5e7eb" : "#a1a1aa" } }, "Membre du CE ou delegue du personnel (DP) : peut declarer des heures de delegation")
+          // Mandats CE / DP : ouvrent l'absence "Delegation" dans son releve d'heures,
+          // dans la limite du credit mensuel (somme des mandats coches)
+          h("div", { style: { marginTop: 12 } },
+            h("div", { style: { fontSize: 12, fontWeight: 700, color: "#a1a1aa", marginBottom: 6 } }, "Mandat de representant du personnel (cumulables)"),
+            MANDATS_RP.map(function(md) {
+              var on = _mandatsRp[0].indexOf(md.k) >= 0;
+              return h("label", { key: md.k, style: { display: "flex", alignItems: "center", gap: 10, padding: "7px 12px", background: on ? "rgba(124,58,237,0.14)" : "rgba(0,0,0,0.20)", border: "1px solid " + (on ? "rgba(167,139,250,0.50)" : "rgba(255,255,255,0.07)"), borderRadius: 8, cursor: "pointer", marginBottom: 6 } },
+                h("input", { type: "checkbox", checked: on, onChange: function(e) {
+                  var coche = e.target.checked;
+                  _mandatsRp[1](function(prev) {
+                    var sans = prev.filter(function(k) { return k !== md.k; });
+                    return coche ? sans.concat([md.k]) : sans;
+                  });
+                }, style: { accentColor: "#a78bfa" } }),
+                h("div", { style: { flex: 1, minWidth: 0 } },
+                  h("div", { style: { fontSize: 13, fontWeight: 600, color: on ? "#e5e7eb" : "#a1a1aa" } }, md.l),
+                  h("div", { style: { fontSize: 11, color: "#71717a" } }, md.r)
+                ),
+                h("span", { style: { fontSize: 13, fontWeight: 800, color: on ? "#ddd6fe" : "#71717a", whiteSpace: "nowrap" } }, md.h + " h")
+              );
+            }),
+            (function() {
+              var q = quotaDelegationH({ mandatsRp: _mandatsRp[0] });
+              return h("div", { style: { fontSize: 12.5, padding: "8px 12px", borderRadius: 8, background: q ? "rgba(124,58,237,0.20)" : "rgba(255,255,255,0.03)", border: "1px solid " + (q ? "rgba(167,139,250,0.45)" : "rgba(255,255,255,0.07)"), color: q ? "#ede9fe" : "#a1a1aa" } },
+                q ? h("span", null, "Credit de delegation : ", h("strong", null, q + " h par mois"), " (au-dela, l'APP Employes bloque l'envoi du releve)") : "Aucun mandat : l'absence \"Delegation\" n'est pas proposee dans son releve d'heures."
+              );
+            })(),
+            h("div", { style: { fontSize: 11, color: "#71717a", marginTop: 6, fontStyle: "italic" } }, "Un suppleant n'a pas d'heures a lui : s'il remplace un titulaire, coche \"titulaire\" le temps du remplacement.")
           )
         ),
         // Section dediee : Mecanicien sous-traitant - TOUJOURS visible (independant de _acces)
@@ -23198,6 +23249,8 @@
         var versEmp = {};
         (personnel || []).forEach(function(p) { if (p && p.id != null) versEmp[String(p.id)] = p.id; });
         (personnel || []).forEach(function(p) { if (p && p.code && p.id != null) versEmp[String(_strToBigintPe(p.code))] = p.id; });
+        // Fiche sans code : l'APP Employes pointe avec "u" + id (comme hashCodePersonnel)
+        (personnel || []).forEach(function(p) { if (p && !p.code && p.id != null) versEmp[String(_strToBigintPe("u" + p.id))] = p.id; });
         (delegRelsPe || []).forEach(function(r) {
           var empId = versEmp[String(r.personnel_id)];
           if (empId == null) return;
@@ -23485,12 +23538,13 @@
       var delegModalPe = _delegModalPe[0]; var setDelegModalPe = _delegModalPe[1];
       var _delegSavePe = useState(false);
       var delegSavePe = _delegSavePe[0]; var setDelegSavePe = _delegSavePe[1];
-      function minutesHmPe(hm) { var p = String(hm || "").split(":"); return p.length < 2 ? 0 : (parseInt(p[0], 10) || 0) * 60 + (parseInt(p[1], 10) || 0); }
+      function minutesHmPe(hm) { var p = String(hm || "").split(/[:Hh]/); return p.length < 2 ? 0 : (parseInt(p[0], 10) || 0) * 60 + (parseInt(p[1], 10) || 0); }
       function frJourPe(ds) { return String(ds).substring(8, 10) + "/" + String(ds).substring(5, 7); }
       function nomEmpPe(emp) { return ((emp.prenom || "") + " " + (emp.nom || "")).trim(); }
       function cleNomPe(s) { return String(s || "").toLowerCase().trim().split(/\s+/).filter(Boolean).sort().join(" "); }
-      // personnel_id des releves = hash du CODE fiche (comme l'APP Employes), repli id
-      function pidReleveDePe(emp) { return _strToBigintPe(emp.code ? emp.code : emp.id); }
+      // personnel_id des releves = hash du CODE fiche (comme l'APP Employes) ; fiche
+      // sans code : "u" + id, comme l'APP Employes et hashCodePersonnel
+      function pidReleveDePe(emp) { return _strToBigintPe(emp.code ? emp.code : "u" + emp.id); }
       function releveDelegPe(empId, dateStr) { return delegRelParEmpJourPe[empId] ? (delegRelParEmpJourPe[empId][dateStr] || null) : null; }
       // Machines connues = celles des rapports de forage envoyes
       var machinesDelegPe = (function() {
@@ -23526,8 +23580,8 @@
           alert("Delegation deja pointee par le releve d'heures de l'APP Employes ce jour-la.\nPour la modifier : Releves d'heures.");
           return;
         }
-        if (!exist && !emp.mandatCeDp) {
-          alert(nomEmpPe(emp) + " n'est pas membre du CE / delegue du personnel.\nCoche la case \"Membre du CE ou delegue du personnel\" sur sa fiche (Personnel) pour pouvoir lui poser des delegations.");
+        if (!exist && !(quotaDelegationH(emp) > 0)) {
+          alert(nomEmpPe(emp) + " n'a aucun mandat de representant du personnel (CE / DP).\nCoche son mandat sur sa fiche (Personnel) pour pouvoir lui poser des delegations.");
           return;
         }
         if (rapportPersoPe[empId + "-" + dateStr]) {
@@ -23581,7 +23635,32 @@
         });
         return { jours: jours, sautes: sautes };
       }
-      async function enregistrerDelegationPe() {
+      // ── Credit mensuel d'heures de delegation (mandats de la fiche, MANDATS_RP).
+      // Minutes deja prises dans le mois affiche (releves en memoire), hors jours
+      // `exclus` (ceux que l'enregistrement va (re)ecrire). Heures hors pause.
+      function delegPrisesMoisPe(empId, exclus) {
+        var d = delegParEmpPe[empId];
+        if (!d) return 0;
+        var t = 0;
+        Object.keys(d.jours).forEach(function(ds) { if (exclus.indexOf(ds) < 0) t += Math.round(d.jours[ds] * 60); });
+        return t;
+      }
+      // Jours que l'enregistrement ecrira (estimation ecran : un releve de
+      // l'APP Employes deja la ce jour-la est saute ; le controle exact se
+      // refait en base a l'enregistrement)
+      function joursEcritsDelegationPe(m) {
+        return joursRetenusDelegationPe(m).jours.filter(function(ds) {
+          var r = releveDelegPe(m.emp.id, ds);
+          return !r || r.source === SOURCE_DELEG_PE;
+        });
+      }
+      function moisLibellePe(ds) {
+        return new Date(String(ds).substring(0, 10) + "T00:00:00").toLocaleDateString("fr-FR", { month: "long" });
+      }
+      // force = depassement accepte par l'admin (circonstances exceptionnelles,
+      // art. Lp. 341-47) : seul le planning le permet, l'APP Employes bloque
+      async function enregistrerDelegationPe(force) {
+        force = force === true;
         var m = delegModalPe;
         if (!m || delegSavePe) return;
         var dureeM = minutesHmPe(m.fin) - minutesHmPe(m.debut);
@@ -23605,7 +23684,7 @@
             total_minutes: dureeM, pause_dejeuner: pauseM > 0 ? m.pause : null,
             absence_type: "delegation", statut: "valide_admin", valide_at: new Date().toISOString()
           };
-          var aInserer = [], aMaj = [];
+          var aInserer = [], aMaj = [], joursEcrits = [];
           jours.forEach(function(ds) {
             var lignes = parJour[ds] || [];
             if (lignes.length === 0) {
@@ -23613,9 +23692,37 @@
               return;
             }
             // 1 releve max par personne et par jour : on ne remplace que NOTRE ligne
-            if (lignes.length === 1 && lignes[0].source === SOURCE_DELEG_PE) aMaj.push(lignes[0].id);
+            if (lignes.length === 1 && lignes[0].source === SOURCE_DELEG_PE) { aMaj.push(lignes[0].id); joursEcrits.push(ds); }
             else sautes.push(frJourPe(ds) + " (deja un releve d'heures)");
           });
+          aInserer.forEach(function(r) { joursEcrits.push(r.date_releve); });
+          // ── Credit mensuel : relu en base (mois calendaire du jour clique),
+          // hors jours reecrits ici ; au-dela -> confirmation "exceptionnel"
+          var quotaH = quotaDelegationH(emp);
+          var dM = String(m.date).substring(0, 10);
+          var yM = parseInt(dM.substring(0, 4), 10), mM = parseInt(dM.substring(5, 7), 10);
+          var moisDebD = dM.substring(0, 8) + "01";
+          var moisFinD = dM.substring(0, 8) + String(new Date(yM, mM, 0).getDate()).padStart(2, "0");
+          var moisRel = await supabase.from("releves_heures").select("date_releve,total_minutes,pause_dejeuner,statut")
+            .eq("personnel_id", pid).ilike("absence_type", "d_l_gation").gte("date_releve", moisDebD).lte("date_releve", moisFinD);
+          if (moisRel.error) throw moisRel.error;
+          var prisesM = 0;
+          (moisRel.data || []).forEach(function(r) {
+            if (String(r.statut || "") === "refuse") return;
+            if (joursEcrits.indexOf(String(r.date_releve).substring(0, 10)) >= 0) return;
+            prisesM += Math.max(0, (parseInt(r.total_minutes, 10) || 0) - minutesHmPe(r.pause_dejeuner));
+          });
+          var nouveauM = (dureeM - pauseM) * joursEcrits.length;
+          if (!force && joursEcrits.length > 0 && prisesM + nouveauM > quotaH * 60) {
+            // Saisie modifiee pendant la relecture : chiffres perimes, on n'affiche rien
+            setDelegModalPe(function(prev) { return prev === m ? Object.assign({}, prev, { depasse: { prisesM: prisesM, nouveauM: nouveauM, quotaH: quotaH } }) : prev; });
+            return;
+          }
+          // Remarque toujours reecrite : une ligne forcee puis corrigee dans le credit
+          // ne garde pas la mention de depassement
+          var remD = "Delegation CE / DP posee depuis le Planning Employes" + (force ? " - depassement du credit mensuel (" + quotaH + "h) accepte : circonstances exceptionnelles" : "");
+          champs.remarques = remD;
+          aInserer.forEach(function(r) { r.remarques = remD; });
           if (aMaj.length) {
             var u = await supabase.from("releves_heures").update(champs).in("id", aMaj).eq("source", SOURCE_DELEG_PE);
             if (u.error) throw u.error;
@@ -24017,10 +24124,15 @@
                       ),
                       (emp.prenom || "") + " " + (emp.nom || ""),
                       // Total des heures de delegation CE / DP du mois (releves d'heures)
-                      delegParEmpPe[emp.id] ? h("span", {
-                        title: "Delegation CE / DP ce mois : " + fmtHeuresPe(delegParEmpPe[emp.id].totalH) + " sur " + delegParEmpPe[emp.id].nbJours + " jour(s) (releves d'heures)",
-                        style: { fontSize: 10, fontWeight: 700, color: "#ddd6fe", background: "rgba(124,58,237,0.30)", border: "1px solid rgba(167,139,250,0.55)", borderRadius: 6, padding: "1px 6px" }
-                      }, "Deleg. " + fmtHeuresPe(delegParEmpPe[emp.id].totalH)) : null
+                      delegParEmpPe[emp.id] ? (function() {
+                        var qE = quotaDelegationH(emp);
+                        var tE = delegParEmpPe[emp.id].totalH;
+                        var tropE = tE * 60 > qE * 60 + 0.5;
+                        return h("span", {
+                          title: "Delegation CE / DP ce mois : " + fmtHeuresPe(tE) + " sur " + delegParEmpPe[emp.id].nbJours + " jour(s) (releves d'heures)" + (qE > 0 ? " - credit du mois : " + qE + "h" : " - aucun mandat sur la fiche") + (tropE ? " - CREDIT DEPASSE" : ""),
+                          style: { fontSize: 10, fontWeight: 700, color: tropE ? "#fecaca" : "#ddd6fe", background: tropE ? "rgba(185,28,28,0.35)" : "rgba(124,58,237,0.30)", border: "1px solid " + (tropE ? "rgba(248,113,113,0.6)" : "rgba(167,139,250,0.55)"), borderRadius: 6, padding: "1px 6px" }
+                        }, "Deleg. " + fmtHeuresPe(tE) + (qE > 0 ? "/" + qE + "h" : ""));
+                      })() : null
                     )
                   ),
                   Array.apply(null, Array(daysInMonth)).map(function(_, i) {
@@ -24148,10 +24260,17 @@
         // ── Fenetre DELEGATION CE / DP (pinceau Delegation) ──
         delegModalPe ? (function() {
           var mD = delegModalPe;
-          function majD(champ, val) { setDelegModalPe(function(prev) { if (!prev) return prev; var n = Object.assign({}, prev); n[champ] = val; return n; }); }
+          function majD(champ, val) { setDelegModalPe(function(prev) { if (!prev) return prev; var n = Object.assign({}, prev); n[champ] = val; n.depasse = null; return n; }); }
           var nettoM = Math.max(0, minutesHmPe(mD.fin) - minutesHmPe(mD.debut) - minutesHmPe(mD.pause));
           var retD = joursRetenusDelegationPe(mD);
           var nbJ = retD.jours.length;
+          // Credit mensuel (estimation ecran, recontrole en base a l'enregistrement)
+          var quotaD = quotaDelegationH(mD.emp);
+          var ecritsD = joursEcritsDelegationPe(mD);
+          var prisesD = delegPrisesMoisPe(mD.emp.id, ecritsD);
+          var ajoutD = nettoM * ecritsD.length;
+          var tropD = prisesD + ajoutD > quotaD * 60;
+          var moisD = moisLibellePe(mD.date);
           var lblJ = new Date(mD.date + "T00:00:00").toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" });
           var optsM = machinesDelegPe.slice();
           var machCour = String(mD.machine || "").toUpperCase().trim();
@@ -24168,7 +24287,11 @@
             h("div", { style: { background: "rgba(124,58,237,0.18)", border: "1px solid rgba(167,139,250,0.40)", color: "#ddd6fe", borderRadius: 8, padding: "9px 12px", fontSize: 13, marginBottom: 12 } },
               h("strong", { style: { fontSize: 15, color: "#fafafa" } }, fmtHeuresPe(nettoM / 60)), " de delegation par jour",
               nbJ > 1 ? h("span", null, " x " + nbJ + " jours (lun -> jeu) = ", h("strong", { style: { color: "#fafafa" } }, fmtHeuresPe(nettoM * nbJ / 60))) : null,
-              retD.sautes.length > 0 ? h("div", { style: { fontSize: 11.5, color: "#c4b5fd", marginTop: 4 } }, "Non poses : " + retD.sautes.join(", ")) : null
+              retD.sautes.length > 0 ? h("div", { style: { fontSize: 11.5, color: "#c4b5fd", marginTop: 4 } }, "Non poses : " + retD.sautes.join(", ")) : null,
+              h("div", { style: { fontSize: 12, marginTop: 6, color: tropD ? "#fecaca" : "#ddd6fe", fontWeight: tropD ? 700 : 500 } },
+                "Credit de " + moisD + " : " + fmtHeuresPe(prisesD / 60) + " deja prises + " + fmtHeuresPe(ajoutD / 60) + " = " + fmtHeuresPe((prisesD + ajoutD) / 60) + " sur " + quotaD + "h",
+                tropD ? " - depasse de " + fmtHeuresPe((prisesD + ajoutD - quotaD * 60) / 60) : " - il restera " + fmtHeuresPe((quotaD * 60 - prisesD - ajoutD) / 60)
+              )
             ),
             h("div", { style: { display: "flex", gap: 10, marginBottom: 10 } },
               h("div", { style: { flex: 1 } }, h("label", { style: lab }, "Machine de son equipe"),
@@ -24188,9 +24311,18 @@
               mD.existant ? h("button", { onClick: function() { supprimerDelegationPe(mD.existant, mD.emp, mD.date); }, disabled: delegSavePe, style: { background: "transparent", border: "1px solid rgba(244,63,94,0.45)", color: "#fda4af", padding: "9px 14px", borderRadius: 8, fontWeight: 700, fontSize: 13, cursor: "pointer" } }, "Supprimer") : h("span"),
               h("div", { style: { display: "flex", gap: 8 } },
                 h("button", { onClick: fermerD, disabled: delegSavePe, style: { background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.12)", color: "#d4d4d8", padding: "9px 14px", borderRadius: 8, fontWeight: 600, fontSize: 13, cursor: "pointer" } }, "Annuler"),
-                h("button", { onClick: enregistrerDelegationPe, disabled: delegSavePe, style: { background: "#7c3aed", border: "none", color: "white", padding: "9px 16px", borderRadius: 8, fontWeight: 700, fontSize: 13, cursor: delegSavePe ? "wait" : "pointer", opacity: delegSavePe ? 0.7 : 1 } }, delegSavePe ? "Enregistrement..." : "Enregistrer")
+                h("button", { onClick: function() { enregistrerDelegationPe(false); }, disabled: delegSavePe, style: { background: "#7c3aed", border: "none", color: "white", padding: "9px 16px", borderRadius: 8, fontWeight: 700, fontSize: 13, cursor: delegSavePe ? "wait" : "pointer", opacity: delegSavePe ? 0.7 : 1 } }, delegSavePe ? "Enregistrement..." : "Enregistrer")
               )
-            )
+            ),
+            // Depassement constate en base a l'enregistrement : l'admin seul peut forcer
+            mD.depasse ? h("div", { style: { marginTop: 12, background: "rgba(185,28,28,0.15)", border: "1px solid rgba(248,113,113,0.55)", borderRadius: 9, padding: "10px 12px", fontSize: 12.5, lineHeight: 1.5, color: "#fecaca" } },
+              h("div", null, h("strong", null, "Credit depasse"), " : " + fmtHeuresPe((mD.depasse.prisesM + mD.depasse.nouveauM) / 60) + " pour " + mD.depasse.quotaH + "h en " + moisD + " (" + fmtHeuresPe(mD.depasse.prisesM / 60) + " deja prises + " + fmtHeuresPe(mD.depasse.nouveauM / 60) + " ici)."),
+              h("div", null, "La loi autorise le depassement seulement en cas de ", h("strong", null, "circonstances exceptionnelles"), "."),
+              h("div", { style: { display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 8, flexWrap: "wrap" } },
+                h("button", { onClick: function() { majD("depasse", null); }, disabled: delegSavePe, style: { background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.12)", color: "#e5e7eb", padding: "8px 12px", borderRadius: 8, fontWeight: 700, fontSize: 12.5, cursor: "pointer" } }, "Corriger les heures"),
+                h("button", { onClick: function() { enregistrerDelegationPe(true); }, disabled: delegSavePe, style: { background: "#b91c1c", border: "none", color: "white", padding: "8px 12px", borderRadius: 8, fontWeight: 700, fontSize: 12.5, cursor: delegSavePe ? "wait" : "pointer" } }, "Poser quand meme (exceptionnel)")
+              )
+            ) : null
           );
         })() : null
       );
