@@ -1734,10 +1734,19 @@
       var ks = mandatsRpDe(emp);
       return MANDATS_RP.reduce(function(t, m) { return t + (ks.indexOf(m.k) >= 0 ? m.h : 0); }, 0);
     }
+    // ── EQUIPIER OUBLIE DANS LE RAPPORT (Tomy 2026-12-16, vecu Guy Stuart le 14/12 sur D39) ──
+    // Un releve d'heures de TRAVAIL (sans absence) sur une machine, pour quelqu'un qui ne
+    // figure dans AUCUN rapport ce jour-la, le rattache de la meme facon a l'equipe du rapport
+    // de cette machine (planning, metres/primes, paquet paie). A partir du 01/12/2026 : les
+    // mois deja payes ne bougent pas.
+    var DEBUT_RELEVE_EQUIPE = "2026-12-01";
+    function estReleveTravailEquipe(r) {
+      return !!r && !String(r.absence_type || "").trim() && String(r.date_releve || "").substring(0, 10) >= DEBUT_RELEVE_EQUIPE;
+    }
     function rapportsAvecDelegations(rapports, releves, personnel) {
       rapports = rapports || [];
       var rels = (releves || []).filter(function(r) {
-        return r && String(r.statut || "") !== "refuse" && estReleveDelegation(r) && r.sondeuse_code && r.date_releve && r.personnel_id != null;
+        return r && String(r.statut || "") !== "refuse" && (estReleveDelegation(r) || estReleveTravailEquipe(r)) && r.sondeuse_code && r.date_releve && r.personnel_id != null;
       });
       if (rels.length === 0) return rapports;
       function hashCode(s) {
@@ -1752,6 +1761,8 @@
       var parPid = {};
       (personnel || []).forEach(function(p) { if (p && p.id != null) parPid[String(p.id)] = p; });
       (personnel || []).forEach(function(p) { if (p && p.code) parPid[String(hashCode(p.code))] = p; });
+      // Fiche sans code : l'APP Employes pointe avec "u" + id
+      (personnel || []).forEach(function(p) { if (p && !p.code && p.id != null) parPid[String(hashCode("u" + p.id))] = p; });
       var presents = {};   // date -> { "c:code" / "n:nom canonique" : true }
       var meilleur = {};   // "date|SONDEUSE" -> index du rapport envoye au plus grand metrage
       rapports.forEach(function(r, i) {
@@ -1779,7 +1790,8 @@
         var idx = meilleur[d + "|" + String(r.sondeuse_code).toUpperCase().trim()];
         if (idx === undefined) return;
         if (!ajouts[idx]) ajouts[idx] = [];
-        ajouts[idx].push({ id: p.code || null, nom: nomP, delegation: true });
+        if (estReleveDelegation(r)) ajouts[idx].push({ id: p.code || null, nom: nomP, delegation: true });
+        else ajouts[idx].push({ id: p.code || null, nom: nomP, viaReleve: true });
         if (!presents[d]) presents[d] = {};
         if (p.code) presents[d]["c:" + String(p.code)] = true;
         if (nomP) presents[d]["n:" + nk(nomP)] = true;
@@ -23268,6 +23280,23 @@
           });
         return function() { cancelled = true; };
       }, [moisDebPe, delegTickPe]);
+      // Releves de TRAVAIL du mois : un equipier oublie dans l'equipe du rapport de sa
+      // machine y est rattache (rapportsAvecDelegations, a partir de DEBUT_RELEVE_EQUIPE)
+      var _travRelsPe = useState([]);
+      var travailRelsPe = _travRelsPe[0]; var setTravailRelsPe = _travRelsPe[1];
+      useEffect(function() {
+        var cancelled = false;
+        if (moisFinPe < DEBUT_RELEVE_EQUIPE) { setTravailRelsPe([]); return function() { cancelled = true; }; }
+        fetchAllRows(function() { return supabase.from("releves_heures")
+          .select("id,personnel_id,date_releve,sondeuse_code,absence_type,statut")
+          .gte("date_releve", moisDebPe).lte("date_releve", moisFinPe).order("id"); })
+          .then(function(res) {
+            if (cancelled) return;
+            if (res.error) { console.warn("[planning-releves-travail]", res.error.message); return; }
+            setTravailRelsPe((res.data || []).filter(estReleveTravailEquipe));
+          });
+        return function() { cancelled = true; };
+      }, [moisDebPe]);
       // personnel_id du releve = hash du CODE fiche (repli : id numerique) -> emp.id
       var delegParEmpPe = {};
       var delegRelParEmpJourPe = {}; // empId -> { "AAAA-MM-JJ": releve } (edition / gomme)
@@ -23368,7 +23397,7 @@
       var rapportPersoPe = {};
       // + elus CE/DP en delegation (releve d'heures) absents des rapports : equipe du rapport
       //   de leur machine, comme pour les primes (rapportsAvecDelegations)
-      rapportsAvecDelegations(ctx.dbRapportsForage || [], delegRelsPe, personnel).forEach(function(r) {
+      rapportsAvecDelegations(ctx.dbRapportsForage || [], delegRelsPe.concat(travailRelsPe), personnel).forEach(function(r) {
         if (!r.date_rapport || !Array.isArray(r.equipe) || r.equipe.length === 0) return;
         // Un rapport BROUILLON (jamais soumis) ne doit pas peindre le planning.
         if (r.statut === "brouillon") return;
@@ -23419,7 +23448,7 @@
           // reste (NP affiche, moyenne creditee) - comme avant la regle.
           var tjAffPe = existingAff ? (existingAff.typeJour || "travail") : null;
           if (existingAff && tjAffPe !== "ferie" && tjAffPe !== "travail" && !npPersoCedePe(tjAffPe, existingAff.chantierId, chId, d)) return;
-          affMap[key] = { chantierId: chId, typeJour: "travail", auto: true, fromRapport: true, viaDelegation: !!m.delegation };
+          affMap[key] = { chantierId: chId, typeJour: "travail", auto: true, fromRapport: true, viaDelegation: !!m.delegation, viaReleve: !!m.viaReleve };
         });
       });
 
@@ -24214,7 +24243,7 @@
                       var affTipPe = affMap[emp.id + "-" + dateStr];
                       var nomChTip = getChantierTitre(currentVal);
                       tip = (isEvt && evtInfo ? (evtInfo.label || currentType) + " - " : "") + nomChTip
-                        + (affTipPe && affTipPe.fromRapport ? (affTipPe.viaDelegation ? " (delegation : metres de l'equipe de sa machine)" : " (deduit du rapport de forage)") : "");
+                        + (affTipPe && affTipPe.fromRapport ? (affTipPe.viaDelegation ? " (delegation : metres de l'equipe de sa machine)" : affTipPe.viaReleve ? " (absent de l'equipe du rapport - rattache par son releve d'heures sur la machine)" : " (deduit du rapport de forage)") : "");
                     }
                     // ── Hors periode de contrat : "non productif" automatique ──
                     // (embauche future ou contrat termine, case vide uniquement)
@@ -26269,7 +26298,22 @@
           });
         return function() { cancelled = true; };
       }, []);
-      var rapportsPrimesPr = rapportsAvecDelegations(ctx.dbRapportsForage || [], delegRelsPr, personnelAll);
+      // + releves de TRAVAIL depuis DEBUT_RELEVE_EQUIPE : equipier oublie dans l'equipe du rapport
+      var _travRelsPr = useState([]);
+      var travailRelsPr = _travRelsPr[0]; var setTravailRelsPr = _travRelsPr[1];
+      useEffect(function() {
+        var cancelled = false;
+        fetchAllRows(function() { return supabase.from("releves_heures")
+          .select("id,personnel_id,date_releve,sondeuse_code,absence_type,statut")
+          .gte("date_releve", DEBUT_RELEVE_EQUIPE).order("id"); })
+          .then(function(res) {
+            if (cancelled) return;
+            if (res.error) { console.warn("[primes-releves-travail]", res.error.message); return; }
+            setTravailRelsPr((res.data || []).filter(estReleveTravailEquipe));
+          });
+        return function() { cancelled = true; };
+      }, []);
+      var rapportsPrimesPr = rapportsAvecDelegations(ctx.dbRapportsForage || [], delegRelsPr.concat(travailRelsPr), personnelAll);
 
       var _selectedSite = useState("");
       var selectedSite = _selectedSite[0]; var setSelectedSite = _selectedSite[1];
