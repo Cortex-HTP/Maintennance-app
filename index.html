@@ -11617,7 +11617,7 @@
       { k: "adresse", l: "Adresse", ia: "adresse" }, { k: "numeroCafat", l: "N° CAFAT", ia: "numero_cafat" }
     ];
 
-    function RhContratIA({ emp, doc, embauche, personnel, onCreerFiche, onProlonger, onContratFiche, onClose }) {
+    function RhContratIA({ emp, doc, embauche, demande, personnel, onCreerFiche, onProlonger, onContratFiche, onClose }) {
       var docDemande = doc || "contrat";
       var _msgs = useState([]); var msgs = _msgs[0]; var setMsgs = _msgs[1];
       var _saisie = useState(""); var saisie = _saisie[0]; var setSaisie = _saisie[1];
@@ -12032,6 +12032,14 @@
         relanceRepriseRef.current = false;
         envoyer("Cette personne a deja une fiche Personnel (" + ((reprise.fiche && reprise.fiche.code) || "") + ") : reprends son identite depuis la fiche et mets le document a jour, sans rien changer d'autre.");
       }, [reprise]);
+      // Demande pre-remplie (Contrat suivant / Reembaucher / Prolonger de la fiche
+      // Personnel) : envoyee d'office a l'ouverture, l'agent redige tout de suite
+      var demandeEnvoyeeRef = React.useRef(false);
+      useEffect(function() {
+        if (demandeEnvoyeeRef.current || !demande) return;
+        demandeEnvoyeeRef.current = true;
+        envoyer(demande);
+      }, []);
 
       var suggestions = RH_SUGGESTIONS[modeEmbauche && !empCree && !estReprise ? "embauche" : docDemande] || [];
       var bulleStyle = function(mien) {
@@ -12899,7 +12907,7 @@
       // trace dans prolongations), sinon le salarie passerait "ancien" a
       // l'ancien terme (acces APP Employes, paie, primes). Renvoie la nouvelle
       // fin appliquee, ou "" si rien a faire.
-      function prolongerParAvenant(empId, nouvelleFin, fichier) {
+      function prolongerParAvenant(empId, nouvelleFin, fichier, noteLibre) {
         var nf = String(nouvelleFin || "").substring(0, 10);
         if (!/^\d{4}-\d{2}-\d{2}$/.test(nf)) return "";
         var x0 = personnel.find(function(x) { return x.id === empId; });
@@ -12912,7 +12920,7 @@
             if (x.id !== empId) return x;
             var histo = (x.prolongations || []).concat([{
               ancienneFin: ancienne, nouvelleFin: nf, date: localISODate(new Date()),
-              note: "Avenant genere par l'agent RH" + (fichier ? " (" + fichier + ")" : "")
+              note: noteLibre ? String(noteLibre) : "Avenant genere par l'agent RH" + (fichier ? " (" + fichier + ")" : "")
             }]);
             return Object.assign({}, x, { dateFinContrat: nf, prolongations: histo });
           });
@@ -13009,7 +13017,28 @@
       // nouvelles dates, type, salaire, poste. Meme calcul que le depot d'un contrat
       // de l'agent RH (planContratFiche) : l'actuel va jusqu'a son terme (ou est clos
       // la veille du nouveau), puis passe dans l'historique avec ses avenants.
-      function openReembauche(emp) {
+      // Avenant de renouvellement possible ? (regles du kit RH : meme CDD, terme pas
+      // depasse, 2 renouvellements maximum, enchainement sans interruption).
+      // "" = oui ; sinon la raison pour laquelle c'est un NOUVEAU contrat.
+      function raisonPasAvenant(emp, debut, type) {
+        var auj = localISODate(new Date());
+        var finA = emp.dateFinContrat ? String(emp.dateFinContrat).substring(0, 10) : "";
+        if (contratAvantSuivant(emp, auj)) return "Sa fiche porte deja le contrat suivant (pas encore commence) : c'est un nouveau contrat.";
+        if (emp.typeContrat !== "CDD") return "Son contrat actuel est un " + (emp.typeContrat || "CDI") + " : c'est un nouveau contrat.";
+        if (type && type !== "CDD") return "Passage en CDI : c'est un nouveau contrat (sans periode d'essai apres son CDD).";
+        if (!RH_ISO_JOUR.test(finA)) return "Son CDD n'a pas de date de fin dans la fiche : c'est un nouveau contrat.";
+        if (finA < auj) return "Son contrat est termine depuis le " + formatDate(finA) + " : un avenant ne peut plus le prolonger, c'est un nouveau contrat.";
+        var nbR = Array.isArray(emp.prolongations) ? emp.prolongations.length : 0;
+        if (nbR >= 2) return "Deja " + nbR + " renouvellements (maximum 2) : c'est un nouveau contrat.";
+        if (debut) {
+          var dS = new Date(finA + "T00:00:00");
+          do { dS.setDate(dS.getDate() + 1); } while (dS.getDay() === 0 || dS.getDay() === 6);
+          if (debut > localISODate(dS)) return "Interruption entre le " + formatDate(finA) + " et le " + formatDate(debut) + " : c'est un nouveau contrat.";
+        }
+        return "";
+      }
+      // opts.prolongeSeul : bouton Prolonger de la fiche (avenant uniquement)
+      function openReembauche(emp, opts) {
         // Date locale (PAS toISOString : avant 11h a Noumea ce serait "hier")
         var t = new Date();
         var iso = localISODate(t);
@@ -13023,7 +13052,15 @@
           do { dN.setDate(dN.getDate() + 1); } while (dN.getDay() === 0 || dN.getDay() === 6);
           deb = localISODate(dN);
         }
-        setReembauche({ emp: emp, actif: actifR, date: deb, typeContrat: emp.typeContrat === "CDD" ? "CDD" : "CDI", dateFinPrevue: "", salaire: emp.salaire != null ? String(emp.salaire).replace(/\s/g, "") : "", role: emp.role || "" });
+        setReembauche({ emp: emp, actif: actifR, date: deb, typeContrat: emp.typeContrat === "CDD" ? "CDD" : "CDI", dateFinPrevue: "", salaire: emp.salaire != null ? String(emp.salaire).replace(/\s/g, "") : "", role: emp.role || "", prolongeSeul: !!(opts && opts.prolongeSeul), choix: "" });
+      }
+      // Avenant deja signe sur papier : la fiche est prolongee sans document
+      function prolongerSansDocument(empR, nf) {
+        var finA = empR.dateFinContrat ? String(empR.dateFinContrat).substring(0, 10) : "";
+        if (!RH_ISO_JOUR.test(String(nf || ""))) { alert("Choisis le nouveau terme du contrat."); return; }
+        if (finA && nf <= finA) { alert("Le nouveau terme doit etre APRES la fin actuelle (" + formatDate(finA) + ")."); return; }
+        if (!prolongerParAvenant(empR.id, nf, "", "Avenant signe sur papier (sans document dans l'app)")) { alert("Prolongation impossible : verifie les dates de la fiche."); return; }
+        setReembauche(null);
       }
       function ncReembauche(r) {
         return { debut: String(r.date || ""), fin: r.typeContrat === "CDD" ? String(r.dateFinPrevue || "") : "", type: r.typeContrat, salaire: r.salaire, role: r.role, identite: null };
@@ -13119,7 +13156,20 @@
             prolongs.length > 0 ? h("div", { style: { fontSize: 11, color: "#a1a1aa", marginTop: 6 } },
               prolongs.length + " prolongation" + (prolongs.length > 1 ? "s" : "") + " deja enregistree" + (prolongs.length > 1 ? "s" : "")) : null
           ),
-          // Formulaire de prolongation
+          // Prolonger = AVENANT redige par l'agent RH (admin, contrat en cours) ;
+          // la fiche est prolongee au depot de l'avenant au Coffre RH (2026-12-16)
+          (ctx.isAdmin && !ctJour) ? (function() {
+            var raisonF = raisonPasAvenant(emp, "", "CDD");
+            return h("div", { style: { padding: 14, borderRadius: 10, background: "rgba(34,197,94,0.06)", border: "1px solid rgba(34,197,94,0.30)", marginBottom: 16 } },
+              h("div", { style: { fontSize: 13, fontWeight: 800, color: "#86efac", marginBottom: 6, display: "flex", alignItems: "center", gap: 8 } },
+                h(Icon, { name: "calendar-plus", size: 15, color: "#86efac" }), "Prolonger le contrat (meme contrat, avenant)"),
+              h("div", { style: { fontSize: 11.5, color: "#a1a1aa", marginBottom: 10, lineHeight: 1.45 } },
+                "MEME contrat, nouvelle date de fin : l'agent RH redige l'avenant de renouvellement a faire signer. La fin de contrat de la fiche est reportee au depot de l'avenant au Coffre RH. Rappel NC : 2 renouvellements au maximum."),
+              raisonF ? h("div", { style: { fontSize: 12, color: "#fde68a", lineHeight: 1.5, marginBottom: 10 } }, raisonF) : null,
+              h(Button, { variant: raisonF ? "secondary" : undefined, onClick: function() { setViewFiche(null); setFicheTab("infos"); openReembauche(emp, { prolongeSeul: true }); } },
+                h(IconText, { icon: "calendar-plus", size: 14 }, raisonF ? "Prolonger sans document..." : "Prolonger...")));
+          })() :
+          // Formulaire de prolongation (sans document : non-admin, ou contrat suivant pas encore commence)
           h("div", { style: { padding: 14, borderRadius: 10, background: "rgba(34,197,94,0.06)", border: "1px solid rgba(34,197,94,0.30)", marginBottom: 16 } },
             h("div", { style: { fontSize: 13, fontWeight: 800, color: "#86efac", marginBottom: 10, display: "flex", alignItems: "center", gap: 8 } },
               h(Icon, { name: "calendar-plus", size: 15, color: "#86efac" }), ctJour ? "Prolonger le contrat SUIVANT (du " + formatDate(String(emp.dateEmbauche).substring(0, 10)) + (fin ? " au " + formatDate(fin) : "") + ")" : "Prolonger le contrat (meme contrat, avenant)"),
@@ -13746,7 +13796,7 @@
           h(PersonnelForm, { onSave: handleSave, onCancel: function() { setShowModal(false); setEditing(null); }, editItem: editing, allPersonnel: personnel })),
         toDelete && h(ConfirmDialog, { title: "Supprimer l'employe ?", message: "Confirmer la suppression de \"" + toDelete.prenom + " " + toDelete.nom + "\" ?", onConfirm: function() { handleDelete(toDelete.id); }, onCancel: function() { setToDelete(null); } }),
         // Modal re-embauche : nouvelle ligne de contrat, historique conserve
-        reembauche && h(Modal, { title: (reembauche.actif ? "Contrat suivant - " : "Reembaucher ") + reembauche.emp.prenom + " " + reembauche.emp.nom, onClose: function() { setReembauche(null); }, size: 560 },
+        reembauche && h(Modal, { title: (reembauche.prolongeSeul ? "Prolonger le CDD - " : reembauche.actif ? "Contrat suivant - " : "Reembaucher ") + reembauche.emp.prenom + " " + reembauche.emp.nom, onClose: function() { setReembauche(null); }, size: 580 },
           (function() {
             var r = reembauche;
             var maj = function(o) { setReembauche(Object.assign({}, r, o)); };
@@ -13754,7 +13804,69 @@
             var dateOk = RH_ISO_JOUR.test(String(r.date || ""));
             var planR = dateOk ? planContratFiche(empR, ncReembauche(r)) : null;
             var roles = RH_ROLES_FICHE.indexOf(r.role) >= 0 || !r.role ? RH_ROLES_FICHE : [r.role].concat(RH_ROLES_FICHE);
+            // ── Document a signer redige par l'agent RH (2026-12-16) : avenant de
+            //    renouvellement si possible, sinon nouveau contrat. La fiche ne change
+            //    qu'au depot au Coffre RH (ou par le lien « sans document »).
+            var iaDispo = !!ctx.isAdmin;
+            var raisonAv = raisonPasAvenant(empR, r.prolongeSeul ? "" : r.date, r.prolongeSeul ? "CDD" : r.typeContrat);
+            var av = r.prolongeSeul || (iaDispo && !raisonAv && r.choix !== "contrat");
+            var finActR = empR.dateFinContrat ? String(empR.dateFinContrat).substring(0, 10) : "";
+            var nbRen = Array.isArray(empR.prolongations) ? empR.prolongations.length : 0;
+            var finAvOk = RH_ISO_JOUR.test(String(r.dateFinPrevue || "")) && (!finActR || r.dateFinPrevue > finActR);
+            var okDoc = av ? (finAvOk && !raisonAv) : !!(planR && planR.change);
+            var okSansDoc = av ? finAvOk : !!(planR && planR.change);
+            var demandeIA = av
+              ? "Renouvellement de son CDD (avenant n°" + (nbRen + 1) + ") : nouveau terme le " + formatDate(r.dateFinPrevue) + " inclus. Fonction, classification et salaire inchanges."
+              : (r.actif ? "Contrat suivant" : "Reembauche") + " : " + r.typeContrat
+                + (r.typeContrat === "CDD" ? (RH_ISO_JOUR.test(String(r.dateFinPrevue || "")) ? " du " + formatDate(r.date) + " au " + formatDate(r.dateFinPrevue) + " inclus" : " a partir du " + formatDate(r.date) + " (date de fin a preciser)") : " a partir du " + formatDate(r.date))
+                + (r.role ? ", poste " + r.role : "") + (parseFloat(r.salaire) > 0 ? ", salaire " + fmtMoney(r.salaire) + " brut par mois" : "") + "."
+                + (r.actif ? "" : " Il a deja travaille chez nous (voir sa fiche).");
+            var rediger = function() {
+              if (!okDoc) return;
+              setReembauche(null);
+              setContratIA({ emp: empR, doc: av ? "avenant_cdd" : "contrat", embauche: false, demande: demandeIA });
+            };
+            var sansDocument = function() {
+              if (!okSansDoc) return;
+              if (av) prolongerSansDocument(empR, r.dateFinPrevue); else confirmReembauche();
+            };
+            var segBtn = function(on, titre, detail, onClick) {
+              return h("button", { type: "button", onClick: onClick, style: { flex: 1, minWidth: 190, textAlign: "left", background: on ? "rgba(99,102,241,0.18)" : "rgba(255,255,255,0.03)", border: "1px solid " + (on ? "rgba(99,102,241,0.6)" : "rgba(255,255,255,0.12)"), borderRadius: 10, padding: "9px 11px", color: "#a1a1aa", cursor: "pointer", fontFamily: "inherit" } },
+                h("div", { style: { fontSize: 13, fontWeight: 800, color: on ? "#c7d2fe" : "#e8e8ed" } }, titre),
+                h("div", { style: { fontSize: 11 } }, detail));
+            };
+            var blocDoc = h("div", { style: { padding: "12px 14px", borderRadius: 12, background: "rgba(165,180,252,0.07)", border: "1px solid rgba(165,180,252,0.35)" } },
+              h("div", { style: { fontSize: 11, fontWeight: 800, color: "#a5b4fc", textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 8, display: "flex", alignItems: "center", gap: 6 } }, h(Icon, { name: "file-text", size: 13, color: "#a5b4fc" }), "Document a signer"),
+              r.prolongeSeul
+                ? h("div", null,
+                    h("div", { style: { fontSize: 13.5, fontWeight: 800 } }, "Avenant de renouvellement n°" + (nbRen + 1)),
+                    raisonAv ? h("div", { style: { fontSize: 12, color: "#fde68a", lineHeight: 1.5, marginTop: 2 } }, raisonAv + " Un avenant ne peut pas etre redige : utilise « Nouveau contrat... » de la fiche, ou le lien sans document si l'avenant est deja signe sur papier.")
+                      : h("div", { style: { fontSize: 11, color: "#a1a1aa", marginTop: 2 } }, "a faire signer avant le " + formatDate(finActR) + " inclus"))
+                : !raisonAv
+                  ? h("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } },
+                      segBtn(av, "Avenant de renouvellement n°" + (nbRen + 1), "meme CDD prolonge, sans nouvel essai", function() { maj({ choix: "avenant" }); }),
+                      segBtn(!av, "Nouveau contrat", "nouveau CDD ou CDI (poste, salaire...)", function() { maj({ choix: "contrat" }); }))
+                  : h("div", null,
+                      h("div", { style: { fontSize: 13.5, fontWeight: 800 } }, "Nouveau contrat"),
+                      h("div", { style: { fontSize: 12, color: "#fde68a", lineHeight: 1.5, marginTop: 2 } }, raisonAv)));
+            if (av) return h("div", { style: { display: "grid", gap: 14 } },
+              iaDispo ? blocDoc : null,
+              h("div", { className: "grid-2-col-mobile", style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 } },
+                h(FormField, { label: "Contrat actuel" }, h("input", { style: inputStyle, disabled: true, value: "CDD du " + formatDate(String(empR.dateEmbauche || "").substring(0, 10)) + " au " + (finActR ? formatDate(finActR) : "?") })),
+                h(FormField, { label: "Nouveau terme (dernier jour inclus)" }, h("input", { type: "date", min: finActR || undefined, style: inputStyle, value: r.dateFinPrevue, onChange: function(e) { maj({ dateFinPrevue: e.target.value }); } }))),
+              h("div", { style: { padding: "10px 14px", borderRadius: 10, background: "rgba(56,189,248,0.07)", border: "1px solid rgba(56,189,248,0.25)", fontSize: 12.5, color: "#cbd5e1", lineHeight: 1.5 } },
+                "Poste, classification et salaire inchanges (c'est le meme contrat qui continue). Pour changer de poste ou de salaire : « Nouveau contrat ». ",
+                iaDispo ? "La fin de contrat de la fiche est reportee au depot de l'avenant au Coffre RH." : "La fin de contrat de la fiche est reportee tout de suite."),
+              h("div", { style: { display: "flex", gap: 10, justifyContent: "flex-end", alignItems: "center", flexWrap: "wrap" } },
+                iaDispo ? h("button", { type: "button", disabled: !okSansDoc, onClick: sansDocument, style: { marginRight: "auto", background: "none", border: "none", color: "#71717a", fontSize: 11.5, textDecoration: "underline", cursor: okSansDoc ? "pointer" : "not-allowed", fontFamily: "inherit", padding: 0 } }, "Prolonger sans document (avenant deja signe sur papier)") : null,
+                h(Button, { variant: "secondary", onClick: function() { setReembauche(null); } }, "Annuler"),
+                iaDispo
+                  ? h(Button, { onClick: rediger, disabled: !okDoc }, h(IconText, { icon: "sparkles", size: 14 }, "Rediger l'avenant"))
+                  : h(Button, { onClick: sansDocument, disabled: !okSansDoc }, h(IconText, { icon: "calendar-plus", size: 14 }, "Prolonger"))),
+              !finAvOk ? h("div", { style: { fontSize: 11.5, color: "#71717a", textAlign: "right" } }, "Choisis le nouveau terme" + (finActR ? " (apres le " + formatDate(finActR) + ")" : "") + ".") : null
+            );
             return h("div", { style: { display: "grid", gap: 14 } },
+              iaDispo ? blocDoc : null,
               h("div", { style: { padding: "10px 14px", borderRadius: 10, background: "rgba(56,189,248,0.07)", border: "1px solid rgba(56,189,248,0.25)", fontSize: 12.5, color: "#cbd5e1", lineHeight: 1.5 } },
                 r.actif
                   ? "Prepare son prochain contrat a l'avance. Il reste en poste jusqu'a la fin de son contrat actuel ; la fiche bascule toute seule le jour du nouveau contrat (planning, paie, primes, APP Employes)."
@@ -13773,10 +13885,13 @@
                 h("table", { style: { width: "100%", borderCollapse: "collapse" } }, h("tbody", null, planR.lignes.map(function(l, i) {
                   return h("tr", { key: i }, h("td", { style: { padding: "4px 6px", color: "#a1a1aa", width: "34%", verticalAlign: "top", borderBottom: "1px solid rgba(255,255,255,0.06)" } }, l[0]), h("td", { style: { padding: "4px 6px", verticalAlign: "top", borderBottom: "1px solid rgba(255,255,255,0.06)" } }, l[1]));
                 })))) : null,
-              h("div", { style: { display: "flex", gap: 10, justifyContent: "flex-end", flexWrap: "wrap" } },
+              h("div", { style: { display: "flex", gap: 10, justifyContent: "flex-end", alignItems: "center", flexWrap: "wrap" } },
+                iaDispo ? h("button", { type: "button", disabled: !okSansDoc, onClick: sansDocument, style: { marginRight: "auto", background: "none", border: "none", color: "#71717a", fontSize: 11.5, textDecoration: "underline", cursor: okSansDoc ? "pointer" : "not-allowed", fontFamily: "inherit", padding: 0 } }, "Enregistrer sans document (deja signe sur papier)") : null,
                 h(Button, { variant: "secondary", onClick: function() { setReembauche(null); } }, "Annuler"),
-                h(Button, { onClick: confirmReembauche, disabled: !planR || !planR.change }, h(IconText, { icon: r.actif ? "calendar-plus" : "user-check", size: 14 }, r.actif ? "Enregistrer le contrat suivant" : "Reembaucher"))),
-              h("div", { style: { fontSize: 11.5, color: "#71717a" } }, "Pour le document a signer : Documents RH > Nouveau contrat (l'agent reprend ces informations).")
+                iaDispo
+                  ? h(Button, { onClick: rediger, disabled: !okDoc }, h(IconText, { icon: "sparkles", size: 14 }, "Rediger le contrat"))
+                  : h(Button, { onClick: confirmReembauche, disabled: !planR || !planR.change }, h(IconText, { icon: r.actif ? "calendar-plus" : "user-check", size: 14 }, r.actif ? "Enregistrer le contrat suivant" : "Reembaucher"))),
+              iaDispo ? h("div", { style: { fontSize: 11.5, color: "#71717a" } }, "L'agent RH redige le contrat avec ces informations ; la fiche passe au nouveau contrat au depot au Coffre RH.") : null
             );
           })()
         ),
@@ -13816,7 +13931,7 @@
         })() : null,
         viewFiche && renderFiche(viewFiche),
         docsRH && h(RhDocumentsRH, { emp: personnel.find(function(x) { return x.id === docsRH.id; }) || docsRH, onClose: function() { setDocsRH(null); }, onChoisir: function(k) { var e = docsRH; setDocsRH(null); setContratIA({ emp: e, doc: k, embauche: false }); } }),
-        contratIA && h(RhContratIA, { emp: contratIA.emp ? (personnel.find(function(x) { return x.id === contratIA.emp.id; }) || contratIA.emp) : null, doc: contratIA.doc, embauche: !!contratIA.embauche, personnel: personnel, onCreerFiche: creerFicheEmbauche, onProlonger: prolongerParAvenant, onContratFiche: appliquerContratFiche, onClose: function() { setContratIA(null); } }),
+        contratIA && h(RhContratIA, { emp: contratIA.emp ? (personnel.find(function(x) { return x.id === contratIA.emp.id; }) || contratIA.emp) : null, doc: contratIA.doc, embauche: !!contratIA.embauche, demande: contratIA.demande || "", personnel: personnel, onCreerFiche: creerFicheEmbauche, onProlonger: prolongerParAvenant, onContratFiche: appliquerContratFiche, onClose: function() { setContratIA(null); } }),
         ficheRapportDetail && renderFicheRapportDetail(ficheRapportDetail)
       );
     }
