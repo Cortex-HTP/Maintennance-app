@@ -23175,10 +23175,13 @@
       //    mois a cote du nom. Heures hors pause, comme dans le paquet Cortex-Paies.
       var _delegPe = useState([]);
       var delegRelsPe = _delegPe[0]; var setDelegRelsPe = _delegPe[1];
+      // Recharge apres une delegation posee / modifiee / supprimee depuis le planning
+      var _delegTickPe = useState(0);
+      var delegTickPe = _delegTickPe[0]; var setDelegTickPe = _delegTickPe[1];
       useEffect(function() {
         var cancelled = false;
         fetchAllRows(function() { return supabase.from("releves_heures")
-          .select("id,personnel_id,date_releve,sondeuse_code,absence_type,total_minutes,pause_dejeuner,statut")
+          .select("id,personnel_id,date_releve,sondeuse_code,absence_type,heure_debut,heure_fin,total_minutes,pause_dejeuner,statut,source")
           .ilike("absence_type", "d_l_gation")
           .gte("date_releve", moisDebPe).lte("date_releve", moisFinPe).order("id"); })
           .then(function(res) {
@@ -23187,9 +23190,10 @@
             setDelegRelsPe((res.data || []).filter(function(r) { return String(r.statut || "") !== "refuse"; }));
           });
         return function() { cancelled = true; };
-      }, [moisDebPe]);
+      }, [moisDebPe, delegTickPe]);
       // personnel_id du releve = hash du CODE fiche (repli : id numerique) -> emp.id
       var delegParEmpPe = {};
+      var delegRelParEmpJourPe = {}; // empId -> { "AAAA-MM-JJ": releve } (edition / gomme)
       (function() {
         var versEmp = {};
         (personnel || []).forEach(function(p) { if (p && p.id != null) versEmp[String(p.id)] = p.id; });
@@ -23198,6 +23202,8 @@
           var empId = versEmp[String(r.personnel_id)];
           if (empId == null) return;
           var ds = String(r.date_releve || "").substring(0, 10);
+          if (!delegRelParEmpJourPe[empId]) delegRelParEmpJourPe[empId] = {};
+          if (!delegRelParEmpJourPe[empId][ds]) delegRelParEmpJourPe[empId][ds] = r;
           var totM = parseInt(r.total_minutes) || 0;
           var pM = 0;
           var pp = String(r.pause_dejeuner || "").split(":");
@@ -23280,6 +23286,7 @@
         return npPersoCedeAuRapport(tjLigne, chantierIdLigne, dateStr, chRapPe ? chRapPe.site : "", saisiesPe, chantiers);
       }
       var rapportCoverPe = {};
+      var rapportPersoPe = {};
       // + elus CE/DP en delegation (releve d'heures) absents des rapports : equipe du rapport
       //   de leur machine, comme pour les primes (rapportsAvecDelegations)
       rapportsAvecDelegations(ctx.dbRapportsForage || [], delegRelsPe, personnel).forEach(function(r) {
@@ -23305,6 +23312,8 @@
           if (!pid && m.id && /^\d+$/.test(String(m.id))) pid = parseInt(m.id, 10);
           if (!pid) return;
           var key = pid + "-" + d;
+          // Present EN PERSONNE dans un rapport envoye (pas ajoute pour sa delegation)
+          if (!m.delegation) rapportPersoPe[key] = chId;
           // Premier rapport du jour gagne (coherent avec affMap ci-dessous).
           if (!rapportCoverPe[key]) rapportCoverPe[key] = chId;
           var existingAff = affMap[key];
@@ -23461,6 +23470,183 @@
       function isPersonnelEvent(b) {
         return b === "ferie" || b === "maladie" || b === "conge" || b === "chomage" || b === "non_productif" || b === "arret";
       }
+
+      // ── DELEGATION CE / DP posee depuis le planning (Tomy 2026-12-15) ──
+      // Cree le MEME releve d'heures que l'APP Employes (absence "delegation",
+      // machine, debut / fin, pause), deja valide : une seule source pour le
+      // planning (case D), les primes (metres de l'equipe de sa machine) et la
+      // paie (heures de delegation). Membres CE / DP seulement ; jamais un jour
+      // ou il est dans un rapport envoye ; 1 releve max par personne et par jour.
+      // Seuls les releves crees ICI (source planning_delegation) se modifient
+      // ou se suppriment depuis le planning ; ceux de l'APP Employes (signes
+      // par le salarie) se corrigent dans Releves d'heures.
+      var SOURCE_DELEG_PE = "planning_delegation";
+      var _delegModalPe = useState(null);
+      var delegModalPe = _delegModalPe[0]; var setDelegModalPe = _delegModalPe[1];
+      var _delegSavePe = useState(false);
+      var delegSavePe = _delegSavePe[0]; var setDelegSavePe = _delegSavePe[1];
+      function minutesHmPe(hm) { var p = String(hm || "").split(":"); return p.length < 2 ? 0 : (parseInt(p[0], 10) || 0) * 60 + (parseInt(p[1], 10) || 0); }
+      function frJourPe(ds) { return String(ds).substring(8, 10) + "/" + String(ds).substring(5, 7); }
+      function nomEmpPe(emp) { return ((emp.prenom || "") + " " + (emp.nom || "")).trim(); }
+      function cleNomPe(s) { return String(s || "").toLowerCase().trim().split(/\s+/).filter(Boolean).sort().join(" "); }
+      // personnel_id des releves = hash du CODE fiche (comme l'APP Employes), repli id
+      function pidReleveDePe(emp) { return _strToBigintPe(emp.code ? emp.code : emp.id); }
+      function releveDelegPe(empId, dateStr) { return delegRelParEmpJourPe[empId] ? (delegRelParEmpJourPe[empId][dateStr] || null) : null; }
+      // Machines connues = celles des rapports de forage envoyes
+      var machinesDelegPe = (function() {
+        var vu = {};
+        (ctx.dbRapportsForage || []).forEach(function(r) {
+          if (r && r.statut !== "brouillon" && r.sondeuse_code) vu[String(r.sondeuse_code).toUpperCase().trim()] = true;
+        });
+        return Object.keys(vu).sort();
+      })();
+      // Machine de son equipe = celle du dernier rapport envoye (<= date) ou il figure
+      function machineHabituellePe(emp, dateStr) {
+        var nomK = cleNomPe(nomEmpPe(emp));
+        var best = null, bestD = "";
+        (ctx.dbRapportsForage || []).forEach(function(r) {
+          if (!r || r.statut === "brouillon" || !r.sondeuse_code || !r.date_rapport) return;
+          var d = String(r.date_rapport).substring(0, 10);
+          if (d > dateStr || d < bestD) return;
+          var dedans = (r.equipe || []).some(function(m) {
+            if (!m) return false;
+            if (emp.code && m.id && String(m.id) === String(emp.code)) return true;
+            return !!(m.nom && nomK && cleNomPe(m.nom) === nomK);
+          });
+          if (dedans) { best = String(r.sondeuse_code).toUpperCase().trim(); bestD = d; }
+        });
+        return best;
+      }
+      function clicDelegationPe(empId, dateStr) {
+        setPainting(false); // pas de balayage : une fenetre par clic
+        var emp = (personnel || []).find(function(p) { return p.id === empId; });
+        if (!emp) return;
+        var exist = releveDelegPe(empId, dateStr);
+        if (exist && exist.source !== SOURCE_DELEG_PE) {
+          alert("Delegation deja pointee par le releve d'heures de l'APP Employes ce jour-la.\nPour la modifier : Releves d'heures.");
+          return;
+        }
+        if (!exist && !emp.mandatCeDp) {
+          alert(nomEmpPe(emp) + " n'est pas membre du CE / delegue du personnel.\nCoche la case \"Membre du CE ou delegue du personnel\" sur sa fiche (Personnel) pour pouvoir lui poser des delegations.");
+          return;
+        }
+        if (rapportPersoPe[empId + "-" + dateStr]) {
+          alert(nomEmpPe(emp) + " est dans l'equipe d'un rapport de forage ENVOYE ce jour-la : il a travaille.\nSi c'est faux, corrige le rapport lui-meme.");
+          return;
+        }
+        if (moisPasseVerrouille(dateStr)) return;
+        var hab = machineHabituellePe(emp, dateStr);
+        var mach = exist && exist.sondeuse_code ? String(exist.sondeuse_code).toUpperCase().trim() : hab;
+        if (!mach) {
+          var autres = delegRelParEmpJourPe[empId] || {};
+          Object.keys(autres).sort().forEach(function(k) { if (autres[k].sondeuse_code) mach = String(autres[k].sondeuse_code).toUpperCase().trim(); });
+        }
+        setDelegModalPe({
+          emp: emp, date: dateStr, existant: exist || null, machineHab: hab,
+          debut: exist && exist.heure_debut ? String(exist.heure_debut).substring(0, 5) : "06:30",
+          fin: exist && exist.heure_fin ? String(exist.heure_fin).substring(0, 5) : "17:00",
+          pause: exist ? (exist.pause_dejeuner ? String(exist.pause_dejeuner).substring(0, 5) : "00:00") : "00:30",
+          machine: mach || machinesDelegPe[0] || "",
+          jusqu: dateStr
+        });
+      }
+      // Jours vises : le jour clique + les lundis -> jeudis jusqu'au "jusqu'au"
+      // (borne au mois affiche : les controles rapport / conge y sont fiables)
+      function joursDelegationPe(m) {
+        var out = [m.date];
+        var fin = m.jusqu && m.jusqu > m.date ? m.jusqu : m.date;
+        if (fin > moisFinPe) fin = moisFinPe;
+        var p = String(m.date).split("-");
+        var dt = new Date(parseInt(p[0], 10), parseInt(p[1], 10) - 1, parseInt(p[2], 10));
+        for (var i = 0; i < 31; i++) {
+          dt.setDate(dt.getDate() + 1);
+          var ds = localISODate(dt);
+          if (ds > fin) break;
+          var w = dt.getDay();
+          if (w >= 1 && w <= 4) out.push(ds);
+        }
+        return out;
+      }
+      // Jours suivants retires d'office : hors contrat, conge approuve, present
+      // en personne dans un rapport envoye (le jour clique est deja controle)
+      function joursRetenusDelegationPe(m) {
+        if (m.existant) return { jours: [m.date], sautes: [] };
+        var sautes = [];
+        var jours = joursDelegationPe(m).filter(function(ds) {
+          if (ds === m.date) return true;
+          var cgJ = getCongePe(m.emp.id, ds);
+          var raison = horsContratPe(m.emp, ds) ? "hors contrat" : (cgJ && cgJ.statut === "approuvee") ? "conge approuve" : rapportPersoPe[m.emp.id + "-" + ds] ? "dans un rapport de forage" : "";
+          if (raison) { sautes.push(frJourPe(ds) + " (" + raison + ")"); return false; }
+          return true;
+        });
+        return { jours: jours, sautes: sautes };
+      }
+      async function enregistrerDelegationPe() {
+        var m = delegModalPe;
+        if (!m || delegSavePe) return;
+        var dureeM = minutesHmPe(m.fin) - minutesHmPe(m.debut);
+        var pauseM = minutesHmPe(m.pause);
+        if (!(dureeM - pauseM > 0)) { alert("Indique l'heure de debut et de fin de la delegation (fin apres le debut, pause deduite)."); return; }
+        var mach = String(m.machine || "").toUpperCase().trim();
+        if (!mach) { alert("Indique la machine de son equipe (pour les metres)."); return; }
+        var emp = m.emp;
+        var pid = pidReleveDePe(emp);
+        var retenus = joursRetenusDelegationPe(m);
+        var jours = retenus.jours;
+        var sautes = retenus.sautes.slice();
+        setDelegSavePe(true);
+        try {
+          var ex = await supabase.from("releves_heures").select("id,date_releve,source").eq("personnel_id", pid).in("date_releve", jours);
+          if (ex.error) throw ex.error;
+          var parJour = {};
+          (ex.data || []).forEach(function(r) { var dj = String(r.date_releve).substring(0, 10); (parJour[dj] = parJour[dj] || []).push(r); });
+          var champs = {
+            sondeuse_code: mach, heure_debut: m.debut, heure_fin: m.fin,
+            total_minutes: dureeM, pause_dejeuner: pauseM > 0 ? m.pause : null,
+            absence_type: "delegation", statut: "valide_admin", valide_at: new Date().toISOString()
+          };
+          var aInserer = [], aMaj = [];
+          jours.forEach(function(ds) {
+            var lignes = parJour[ds] || [];
+            if (lignes.length === 0) {
+              aInserer.push(Object.assign({ personnel_id: pid, date_releve: ds, source: SOURCE_DELEG_PE, prime_panier: 0, remarques: "Delegation CE / DP posee depuis le Planning Employes" }, champs));
+              return;
+            }
+            // 1 releve max par personne et par jour : on ne remplace que NOTRE ligne
+            if (lignes.length === 1 && lignes[0].source === SOURCE_DELEG_PE) aMaj.push(lignes[0].id);
+            else sautes.push(frJourPe(ds) + " (deja un releve d'heures)");
+          });
+          if (aMaj.length) {
+            var u = await supabase.from("releves_heures").update(champs).in("id", aMaj).eq("source", SOURCE_DELEG_PE);
+            if (u.error) throw u.error;
+          }
+          if (aInserer.length) {
+            var ins = await supabase.from("releves_heures").insert(aInserer);
+            if (ins.error) throw ins.error;
+          }
+          setDelegModalPe(null);
+          setDelegTickPe(function(t) { return t + 1; });
+          var nbOk = aInserer.length + aMaj.length;
+          var msgD = nomEmpPe(emp) + " : " + nbOk + " jour(s) de delegation enregistre(s)";
+          if (sautes.length) alert(msgD + ".\n\nJours non poses :\n- " + sautes.join("\n- "));
+          else if (ctx.showToast) ctx.showToast(msgD, "success");
+        } catch (e) {
+          alert("Erreur : " + ((e && e.message) || e));
+        } finally {
+          setDelegSavePe(false);
+        }
+      }
+      function supprimerDelegationPe(rel, emp, dateStr) {
+        if (!rel || rel.source !== SOURCE_DELEG_PE) return;
+        if (!window.confirm("Supprimer la delegation de " + nomEmpPe(emp) + " du " + frJourPe(dateStr) + " ?")) return;
+        supabase.from("releves_heures").delete().eq("id", rel.id).eq("source", SOURCE_DELEG_PE).then(function(res) {
+          if (res.error) { alert("Erreur: " + res.error.message); return; }
+          setDelegModalPe(null);
+          setDelegTickPe(function(t) { return t + 1; });
+          if (ctx.showToast) ctx.showToast("Delegation supprimee", "success");
+        });
+      }
+
       function handleCellClick(empId, dateStr) {
         // Pas de peinture hors periode de contrat (avant embauche / apres fin)
         var empHC = (personnel || []).find(function(p) { return p.id === empId; });
@@ -23478,7 +23664,18 @@
           alert("Conge APPROUVE ce jour-la : cette case ne se modifie pas depuis le planning.\nSi la situation a change, annule d'abord le conge.");
           return;
         }
+        if (brush === "delegation") { clicDelegationPe(empId, dateStr); return; }
         if (brush === "eraser") {
+          // Delegation posee DEPUIS LE PLANNING ce jour-la : la gomme la retire
+          // (celles de l'APP Employes ne s'effacent pas d'ici : gomme normale)
+          var relDelG = releveDelegPe(empId, dateStr);
+          if (relDelG && relDelG.source === SOURCE_DELEG_PE) {
+            setPainting(false);
+            if (moisPasseVerrouille(dateStr)) return;
+            var empDelG = (personnel || []).find(function(p) { return p.id === empId; });
+            supprimerDelegationPe(relDelG, empDelG || { prenom: "", nom: "" }, dateStr);
+            return;
+          }
           if (rapportCoverPe[empId + "-" + dateStr]) {
             // ── Evenement personnel pose A LA MAIN sous un jour couvert par
             // un rapport ENVOYE (vecu Fabien 02/11 : NP pose par erreur,
@@ -23548,6 +23745,7 @@
         // (le mouseup peut etre perdu dans une boite de dialogue ou hors
         // fenetre : painting resterait bloque a true)
         if (ev && ev.buttons === 0) { if (painting) setPainting(false); return; }
+        if (brush === "delegation") return; // delegation : clic par clic (fenetre), jamais au balayage
         if (painting && brush) {
           // ── Balayage : cases PROTEGEES sautees en silence ──
           // conge approuve : jamais touche (ecrasement silencieux = primes faussees)
@@ -23739,6 +23937,24 @@
               );
             }),
             h("div", { style: { width: 1, height: 28, background: "rgba(255,255,255,0.08)", margin: "0 4px" } }),
+            // DELEGATION CE / DP : cree le releve d'heures "Delegation" (membres CE / DP)
+            h("button", {
+              title: "Membres CE / DP : cree le releve d'heures \"Delegation\" du jour (heures payees + metres de l'equipe de sa machine)",
+              onClick: function() { setBrush(brush === "delegation" ? null : "delegation"); },
+              style: {
+                display: "flex", alignItems: "center", gap: 6, padding: "8px 12px",
+                border: brush === "delegation" ? "2px solid #a78bfa" : "1px solid rgba(255,255,255,0.1)",
+                borderRadius: 8, cursor: "pointer", fontSize: 12, fontWeight: 600,
+                background: brush === "delegation" ? "rgba(124,58,237,0.30)" : "rgba(255,255,255,0.05)",
+                color: brush === "delegation" ? "#fafafa" : "#a1a1aa",
+                boxShadow: brush === "delegation" ? "0 0 0 3px rgba(167,139,250,0.35)" : "none",
+                transition: "all 0.15s"
+              }
+            },
+              h("div", { style: { width: 16, height: 16, borderRadius: 4, background: "#7c3aed", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 8, fontWeight: 800, color: "white" } }, "D"),
+              "Delegation CE / DP"
+            ),
+            h("div", { style: { width: 1, height: 28, background: "rgba(255,255,255,0.08)", margin: "0 4px" } }),
             h("button", {
               onClick: function() { setBrush(brush === "eraser" ? null : "eraser"); },
               style: {
@@ -23755,7 +23971,7 @@
               "Effacer"
             ),
             brush ? h("div", { style: { marginLeft: 8, fontSize: 12, color: "#a1a1aa", fontStyle: "italic" } },
-              brush === "eraser" ? "Cliquez ou glissez pour effacer" : isPersonnelEvent(brush) ? "Cliquez ou glissez pour marquer" : "Cliquez ou glissez pour peindre"
+              brush === "eraser" ? "Cliquez ou glissez pour effacer" : brush === "delegation" ? "Cliquez sur le jour d'un membre CE / DP" : isPersonnelEvent(brush) ? "Cliquez ou glissez pour marquer" : "Cliquez ou glissez pour peindre"
             ) : h("div", { style: { marginLeft: 8, fontSize: 12, color: "#71717a", fontStyle: "italic" } }, "Selectionnez un outil ci-dessus")
           )
         ),
@@ -23886,7 +24102,10 @@
                     var aDelegPe = delegJourPe !== undefined;
                     var badgeDelegPe = false;
                     if (aDelegPe) {
-                      var tipDel = "Delegation CE / DP : " + (delegJourPe > 0 ? fmtHeuresPe(delegJourPe) : "heures non saisies") + " (releve d'heures)";
+                      var relDelTip = releveDelegPe(emp.id, dateStr);
+                      var tipDel = "Delegation CE / DP : " + (delegJourPe > 0 ? fmtHeuresPe(delegJourPe) : "heures non saisies")
+                        + (relDelTip && relDelTip.sondeuse_code ? ", " + String(relDelTip.sondeuse_code).toUpperCase() : "")
+                        + (relDelTip && relDelTip.source === SOURCE_DELEG_PE ? " (posee depuis le planning)" : " (releve d'heures)");
                       if (!cellColor && !cgInfo) {
                         cellStyle.background = "#7c3aed";
                         cellStyle.opacity = 1;
@@ -23925,7 +24144,55 @@
               })
             )
           )
-        )
+        ),
+        // ── Fenetre DELEGATION CE / DP (pinceau Delegation) ──
+        delegModalPe ? (function() {
+          var mD = delegModalPe;
+          function majD(champ, val) { setDelegModalPe(function(prev) { if (!prev) return prev; var n = Object.assign({}, prev); n[champ] = val; return n; }); }
+          var nettoM = Math.max(0, minutesHmPe(mD.fin) - minutesHmPe(mD.debut) - minutesHmPe(mD.pause));
+          var retD = joursRetenusDelegationPe(mD);
+          var nbJ = retD.jours.length;
+          var lblJ = new Date(mD.date + "T00:00:00").toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" });
+          var optsM = machinesDelegPe.slice();
+          var machCour = String(mD.machine || "").toUpperCase().trim();
+          if (machCour && optsM.indexOf(machCour) < 0) optsM.unshift(machCour);
+          var lab = { display: "block", fontSize: 11, fontWeight: 700, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: 0.4, marginBottom: 4 };
+          var inp = { width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid rgba(255,255,255,0.14)", background: "rgba(0,0,0,0.25)", color: "#fafafa", fontSize: 14, fontFamily: "inherit", boxSizing: "border-box" };
+          var fermerD = function() { if (!delegSavePe) setDelegModalPe(null); };
+          return h(Modal, { title: (mD.existant ? "Modifier la delegation - " : "Delegation CE / DP - ") + nomEmpPe(mD.emp) + ", " + lblJ, onClose: fermerD, size: 480 },
+            h("div", { style: { display: "flex", gap: 10, marginBottom: 12 } },
+              h("div", { style: { flex: 1 } }, h("label", { style: lab }, "Debut"), h("input", { type: "time", value: mD.debut, onChange: function(e) { majD("debut", e.target.value); }, style: inp })),
+              h("div", { style: { flex: 1 } }, h("label", { style: lab }, "Fin"), h("input", { type: "time", value: mD.fin, onChange: function(e) { majD("fin", e.target.value); }, style: inp })),
+              h("div", { style: { flex: 1 } }, h("label", { style: lab }, "Pause"), h("input", { type: "time", value: mD.pause, onChange: function(e) { majD("pause", e.target.value); }, style: inp }))
+            ),
+            h("div", { style: { background: "rgba(124,58,237,0.18)", border: "1px solid rgba(167,139,250,0.40)", color: "#ddd6fe", borderRadius: 8, padding: "9px 12px", fontSize: 13, marginBottom: 12 } },
+              h("strong", { style: { fontSize: 15, color: "#fafafa" } }, fmtHeuresPe(nettoM / 60)), " de delegation par jour",
+              nbJ > 1 ? h("span", null, " x " + nbJ + " jours (lun -> jeu) = ", h("strong", { style: { color: "#fafafa" } }, fmtHeuresPe(nettoM * nbJ / 60))) : null,
+              retD.sautes.length > 0 ? h("div", { style: { fontSize: 11.5, color: "#c4b5fd", marginTop: 4 } }, "Non poses : " + retD.sautes.join(", ")) : null
+            ),
+            h("div", { style: { display: "flex", gap: 10, marginBottom: 10 } },
+              h("div", { style: { flex: 1 } }, h("label", { style: lab }, "Machine de son equipe"),
+                optsM.length > 0
+                  ? h("select", { value: machCour, onChange: function(e) { majD("machine", e.target.value); }, style: inp },
+                      optsM.map(function(mc) { return h("option", { key: mc, value: mc }, mc + (mc === mD.machineHab ? " (son equipe)" : "")); }))
+                  : h("input", { type: "text", value: mD.machine, placeholder: "ex. D36", onChange: function(e) { majD("machine", e.target.value); }, style: inp })
+              ),
+              h("div", { style: { flex: 1 } }, h("label", { style: lab }, "Jusqu'au (inclus)"),
+                h("input", { type: "date", value: mD.jusqu, min: mD.date, max: moisFinPe, disabled: !!mD.existant, onChange: function(e) { majD("jusqu", e.target.value || mD.date); }, style: Object.assign({}, inp, mD.existant ? { opacity: 0.5 } : {}) }))
+            ),
+            h("div", { style: { fontSize: 12, color: "#a1a1aa", lineHeight: 1.55, marginBottom: 16 } },
+              machCour ? h("div", null, "Ce jour-la il touche les metres de l'equipe de la ", h("strong", { style: { color: "#e5e7eb" } }, machCour), " (comme s'il etait dans le rapport).") : null,
+              h("div", null, "Enregistre comme un releve d'heures \"Delegation (CE / DP)\" deja valide : les heures vont dans la paie, les metres dans ses primes.")
+            ),
+            h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 } },
+              mD.existant ? h("button", { onClick: function() { supprimerDelegationPe(mD.existant, mD.emp, mD.date); }, disabled: delegSavePe, style: { background: "transparent", border: "1px solid rgba(244,63,94,0.45)", color: "#fda4af", padding: "9px 14px", borderRadius: 8, fontWeight: 700, fontSize: 13, cursor: "pointer" } }, "Supprimer") : h("span"),
+              h("div", { style: { display: "flex", gap: 8 } },
+                h("button", { onClick: fermerD, disabled: delegSavePe, style: { background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.12)", color: "#d4d4d8", padding: "9px 14px", borderRadius: 8, fontWeight: 600, fontSize: 13, cursor: "pointer" } }, "Annuler"),
+                h("button", { onClick: enregistrerDelegationPe, disabled: delegSavePe, style: { background: "#7c3aed", border: "none", color: "white", padding: "9px 16px", borderRadius: 8, fontWeight: 700, fontSize: 13, cursor: delegSavePe ? "wait" : "pointer", opacity: delegSavePe ? 0.7 : 1 } }, delegSavePe ? "Enregistrement..." : "Enregistrer")
+              )
+            )
+          );
+        })() : null
       );
     }
 
