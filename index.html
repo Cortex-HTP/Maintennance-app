@@ -2810,6 +2810,49 @@
             if (rn.debut < debutPlusAncien && ecartAv > 3) premierArret = false;
           });
         }
+        // CDD : JOURS SANS TRAVAIL (decision du gerant, 2026-12-16). Jour de semaine (lundi ->
+        // jeudi) du contrat, deja passe, non ferie, sans RIEN au planning, sans releve d'heures ni
+        // demande approuvee = jour non travaille. Cortex-Paies le pose en conges payes tant que le
+        // solde le permet, sinon en absence sans solde. Comme pour un conge, les vendredi et samedi
+        // non travailles qui suivent un jeudi vide comptent (jours ouvrables).
+        var datesSansTravail = [];
+        if (String(emp.typeContrat || "") === "CDD") {
+          var aujST = localISODate(new Date());
+          var relST = {};
+          (deps.relevesHeures || []).forEach(function(r) {
+            if (!r || String(r.statut || "") === "refuse" || estAbsenceReleve(r)) return;
+            if (String(r.personnel_id) !== String(hashEmp) && String(r.personnel_id) !== String(emp.id)) return;
+            relST[String(r.date_releve || "").substring(0, 10)] = true;
+          });
+          var videST = function(dS) {
+            if (dS < debutISO || dS > finISO || dS >= aujST) return false;
+            if (affParDate[dS] || relST[dS] || feriesTous[dS] || cpOuvrables[dS] || sansSoldeMois[dS] || datesMal[dS]) return false;
+            if (!dansFenetreEmploi(emp, dS)) return false;
+            var iS = cgEmp ? cgEmp[dS] : null;
+            return !(iS && iS.statut === "approuvee");
+          };
+          var stSet = {};
+          var curST = new Date(debutISO + "T00:00:00"), gST = 0;
+          while (gST < 45) {
+            var dsST = localISODate(curST);
+            if (dsST > finISO) break;
+            var dwST = curST.getDay();
+            if (dwST >= 1 && dwST <= 4 && videST(dsST)) {
+              stSet[dsST] = true;
+              var nxST = new Date(curST.getTime());
+              for (var kST = 0; kST < 3; kST++) {
+                nxST.setDate(nxST.getDate() + 1);
+                var dwN = nxST.getDay(), dsN = localISODate(nxST);
+                if (dwN >= 1 && dwN <= 4) break;
+                if (dwN === 0 || feriesTous[dsN]) continue;
+                if (videST(dsN)) stSet[dsN] = true; else break;
+              }
+            }
+            curST.setDate(curST.getDate() + 1);
+            gST++;
+          }
+          datesSansTravail = Object.keys(stSet).sort();
+        }
         // JOURS PAYES AUTO (entree/sortie en cours de mois), regle LEGALE des jours OUVRABLES comme
         // le prestataire : si le contrat ne couvre pas TOUT le mois civil, jours payes = jours
         // ouvrables (lundi -> samedi, feries exclus car payes a part) couverts par le contrat
@@ -2873,6 +2916,8 @@
           joursTravail: compte.travail, joursConge: compte.conge, periodesConge: periodesConge, joursMaladie: compte.maladie,
           joursFerie: compte.ferie, joursChomage: compte.chomage, joursArret: compte.arret,
           joursAutresAbsences: Object.keys(sansSoldeMois).length, // conges SANS SOLDE : retenus, jamais payes
+          datesSansSolde: Object.keys(sansSoldeMois).sort(),
+          datesSansTravail: datesSansTravail, // CDD : jours vides au planning -> conges ou sans solde (Cortex)
           // Depart entre le 26 et la fin du mois : ses primes du 26 au depart ne seraient payees
           // nulle part (le salarie n'est plus dans le paquet du mois suivant) -> ajoutees ici
           primeMetrage: Math.round((primesParId[emp.id] || 0) + ((departMois && departMois > finPrimesISO) ? (primesFinMoisParId[emp.id] || 0) : 0)),
