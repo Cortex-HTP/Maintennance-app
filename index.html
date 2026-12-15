@@ -9197,6 +9197,13 @@
       // Codes proposes dans le filtre de l'onglet
       var codesFiltre = Array.from(new Set((carburants || []).filter(function(c) { var cat = getCategorie(c.sondeuse_code); return onglet === "vehicules" ? cat === "vl" : cat !== "vl"; }).map(function(c) { return codeCanon(c.sondeuse_code); }).filter(Boolean)));
       if (onglet === "vehicules") Object.keys(codesKmTerrain).forEach(function(k) { if (codesFiltre.indexOf(k) < 0) codesFiltre.push(k); });
+      // Tout le parc de l'onglet, meme sans plein ni releve (avant : seuls les codes
+      // deja saisis apparaissaient dans la liste)
+      equipements.forEach(function(eq) {
+        if (onglet === "vehicules" ? !estVehicule(eq) : estVehicule(eq)) return;
+        var k = codeEq(eq);
+        if (k && codesFiltre.indexOf(k) < 0) codesFiltre.push(k);
+      });
       codesFiltre.sort();
 
       // ═══ Onglet MACHINES ═══
@@ -9426,6 +9433,8 @@
         var codes = {};
         Object.keys(pleinsParCode).forEach(function(k) { codes[k] = true; });
         Object.keys(relParCode).forEach(function(k) { codes[k] = true; });
+        // Tout le parc vehicules, meme sans plein ni releve sur la periode (ligne grisee)
+        equipements.forEach(function(eq) { if (estVehicule(eq)) codes[codeEq(eq)] = true; });
         var stats = Object.keys(codes).map(function(code) {
           var pl = pleinsParCode[code] || [];
           var rel = relParCode[code] || [];
@@ -9441,8 +9450,10 @@
             nbRel: rel.filter(function(r) { return dansPeriode(r.date); }).length,
             dernier: dernier
           };
-        }).filter(function(s) { return s.nbPleins > 0 || s.nbRel > 0 || s.per.km; })
-          .sort(function(a, b) { return b.litres - a.litres || (a.code < b.code ? -1 : 1); });
+        }).map(function(s) { s.inactif = !(s.nbPleins > 0 || s.nbRel > 0 || s.per.km); return s; })
+          // Vehicules actifs sur la periode d'abord (litres decroissants), puis les autres
+          .sort(function(a, b) { return (a.inactif ? 1 : 0) - (b.inactif ? 1 : 0) || b.litres - a.litres || (a.code < b.code ? -1 : 1); });
+        var nbActifsVeh = stats.filter(function(s) { return !s.inactif; }).length;
 
         var totL = stats.reduce(function(s, x) { return s + x.litres; }, 0);
         var nbPleinsTot = stats.reduce(function(s, x) { return s + x.nbPleins; }, 0);
@@ -9483,7 +9494,7 @@
           stats.length === 0 ? h(Card, { style: { marginBottom: 20 } }, h("div", { style: { padding: 30, textAlign: "center", color: "#71717a" } }, "Aucun plein ni releve km de vehicule sur cette periode")) :
           h(Card, { style: { padding: 0, overflow: "hidden", marginBottom: 20 } },
             h("div", { style: { display: "flex", alignItems: "center", gap: 10, padding: "14px 18px", borderBottom: "1px solid rgba(255,255,255,0.06)", flexWrap: "wrap" } },
-              h("h3", { style: { margin: 0, fontSize: 14, fontWeight: 700, marginRight: "auto" } }, "Recap par vehicule (" + stats.length + ")"),
+              h("h3", { style: { margin: 0, fontSize: 14, fontWeight: 700, marginRight: "auto" } }, "Recap par vehicule (" + (nbActifsVeh < stats.length ? nbActifsVeh + " actifs sur " + stats.length : stats.length) + ")"),
               filterMachine !== "all" ? h("button", { onClick: function() { setFilterMachine("all"); }, style: { background: "rgba(99,102,241,0.15)", border: "1px solid rgba(99,102,241,0.4)", color: "#c7d2fe", borderRadius: 8, padding: "4px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" } }, "Voir tous les vehicules") : null
             ),
             h("div", { style: { overflowX: "auto" } },
@@ -9492,7 +9503,22 @@
                 h("tbody", null, stats.map(function(s) {
                   var col = couleurL100(s);
                   var choisi = filterMachine === s.code;
-                  var sous = s.eq ? [s.eq.Nom, [s.eq.Marque, s.eq.Modele].filter(Boolean).join(" ")].filter(Boolean).join(" - ") : "";
+                  var sous = s.eq ? [s.eq.Nom, [s.eq.Marque, s.eq.Modele].filter(Boolean).join(" ") || s.eq.Type].filter(Boolean).join(" - ") : "";
+                  // Vehicule du parc sans plein ni releve sur la periode : ligne grisee
+                  if (s.inactif) return h("tr", { key: s.code, onClick: function() { setFilterMachine(choisi ? "all" : s.code); }, title: "Aucun plein ni releve km sur cette periode", style: { borderTop: "1px solid rgba(255,255,255,0.04)", cursor: "pointer", background: choisi ? "rgba(99,102,241,0.12)" : "transparent", opacity: 0.5 } },
+                    h("td", { style: Object.assign({}, tdS, { whiteSpace: "nowrap" }) },
+                      h("div", { style: { fontWeight: 700, color: "#a78bfa", fontFamily: "monospace" } }, s.code),
+                      sous ? h("div", { style: { fontSize: 11, color: "#94a3b8" } }, sous) : null),
+                    h("td", { style: tdS }, 0),
+                    h("td", { style: Object.assign({}, tdS, { fontFamily: "monospace", color: "#71717a" }) }, "0 L"),
+                    h("td", { style: Object.assign({}, tdS, { color: "#71717a" }) }, "-"),
+                    h("td", { style: Object.assign({}, tdS, { color: "#71717a", fontSize: 11.5 }) }, "Aucun plein ni releve sur la periode"),
+                    h("td", { style: Object.assign({}, tdS, { color: "#71717a" }) }, "-"),
+                    h("td", { style: Object.assign({}, tdS, { color: "#71717a" }) }, "-"),
+                    h("td", { style: Object.assign({}, tdS, { whiteSpace: "nowrap" }) }, s.dernier
+                      ? [h("div", { key: "a", style: { fontFamily: "monospace", color: "#7dd3fc", fontWeight: 700 } }, nbFr(s.dernier.km) + " km"), h("div", { key: "b", style: { fontSize: 10.5, color: "#71717a" } }, "le " + fmtFr(s.dernier.date))]
+                      : "-")
+                  );
                   return h("tr", { key: s.code, onClick: function() { setFilterMachine(choisi ? "all" : s.code); }, title: "Cliquer pour filtrer les releves et les pleins", style: { borderTop: "1px solid rgba(255,255,255,0.04)", cursor: "pointer", background: choisi ? "rgba(99,102,241,0.12)" : "transparent" } },
                     h("td", { style: Object.assign({}, tdS, { whiteSpace: "nowrap" }) },
                       h("div", { style: { fontWeight: 700, color: "#a78bfa", fontFamily: "monospace" } }, s.code),
