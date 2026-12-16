@@ -282,15 +282,36 @@
     // (PostgREST plafonne chaque select a 1000 lignes, silencieusement).
     // buildQuery DOIT porter un tri stable (.order(...).order("id")) sinon les
     // pages se chevauchent entre deux requetes (doublons + lignes perdues).
+    // Vitesse (2026-12-17) : 1re page seule (la plupart des tables tiennent en 1000 lignes), puis
+    // les pages suivantes par VAGUES de 5 en parallele au lieu d'une a la fois (une table de 8000
+    // lignes : 2 allers-retours au lieu de 8). Pages recollees dans l'ordre ; on s'arrete a la
+    // premiere page incomplete (les suivantes de la vague sont vides et ignorees).
+    var FETCH_PAGES_PARALLELES = 5;
+    // Colonnes de rapports_forage chargees dans ctx.dbRapportsForage (boot + rafraichissements) :
+    // SANS les signatures base64 (17,6 Mo sur 18,7 en dec. 2026). Soumissions a sa propre liste
+    // (RAPS_COLS) et charge les signatures a la demande.
+    var RF_COLS_LEGERES = "id,date_rapport,sondeuse_code,equipement_id,chantier_id,client,lieu,quart,equipe,horametre,sondages,activites,remarques,consommables_perdus,controles_ok,total_metres,total_heures,personnel_id,statut,created_at,non_productif,motif_non_productif";
     var fetchAllRows = async function(buildQuery, maxRows) {
-      var all = []; var fromR = 0; var capR = maxRows || 50000;
-      while (all.length < capR) {
-        var resR = await buildQuery().range(fromR, fromR + 999);
-        if (resR.error) return { data: all, error: resR.error };
-        var rowsR = resR.data || [];
-        all = all.concat(rowsR);
-        if (rowsR.length < 1000) break;
-        fromR += 1000;
+      var capR = maxRows || 50000;
+      var premiere = await buildQuery().range(0, 999);
+      if (premiere.error) return { data: [], error: premiere.error };
+      var all = premiere.data || [];
+      if (all.length < 1000) return { data: all, error: null };
+      var fromR = 1000, fini = false;
+      while (!fini && all.length < capR) {
+        var vague = [];
+        for (var kV = 0; kV < FETCH_PAGES_PARALLELES && fromR + kV * 1000 < capR; kV++) {
+          vague.push(buildQuery().range(fromR + kV * 1000, fromR + kV * 1000 + 999));
+        }
+        if (!vague.length) break;
+        var resV = await Promise.all(vague);
+        for (var jV = 0; jV < resV.length; jV++) {
+          if (resV[jV].error) return { data: all, error: resV[jV].error };
+          var rowsV = resV[jV].data || [];
+          all = all.concat(rowsV);
+          if (rowsV.length < 1000) { fini = true; break; }
+        }
+        fromR += vague.length * 1000;
       }
       return { data: all, error: null };
     };
@@ -50483,7 +50504,41 @@
       // Chargement des donnees apres login
       const loadAll = useCallback(async () => {
         setDataLoading(true);
+        var t0Chargement = Date.now();
         try {
+          // Vitesse (2026-12-17) : TOUTES les lectures partent en meme temps (avant : bloc 1, PUIS
+          // bloc 2, PUIS la compta FEC page par page, PUIS le carburant). Les etats sont toujours
+          // poses ensemble a la fin (aucun ecran ne voit un chargement partiel).
+          var pBloc2 = Promise.all([
+            fetchAllRows(function() { return supabase.from("affectations").select("*").order("id"); }),
+            supabase.from("paliers_primes").select("*").order("site").order("seuil_mh"),
+            fetchAllRows(function() { return supabase.from("chantier_equipements").select("*").order("id"); }),
+            supabase.from("demandes_financement").select("*").order("created_at", { ascending: false }),
+            fetchAllRows(function() { return supabase.from("releves_journaliers").select("*").order("date_releve", { ascending: false }).order("id"); }),
+            // Rapports forage : light fetch (sans signatures lourdes en base64)
+            fetchAllRows(function() { return supabase.from("rapports_forage").select(RF_COLS_LEGERES).order("date_rapport", { ascending: false }).order("id"); }),
+            supabase.from("emprunts").select("*").order("date_debut", { ascending: false }),
+            supabase.from("charges_fixes").select("*").order("categorie").order("libelle"),
+            supabase.from("bug_logs").select("*").order("created_at", { ascending: false }).limit(500),
+          ]).catch(function(e) { console.error("Tables planning/primes non disponibles:", e && e.message); return null; });
+          // Ecritures FEC (couts reels) : 512* banque + 401* fournisseurs + 6* charges,
+          // annee en cours + N-1. Pagine (classe 6 depasse la limite serveur de 1000).
+          // journal_code + piece sont INDISPENSABLES : ils identifient la piece
+          // comptable, seule cle qui permette de reconnaitre un virement interne
+          // SG <-> BCI (meme piece, un debit 512 et un credit 512). Sans eux, le
+          // regroupement retombe sur la DATE et neutralise a tort toutes les
+          // ecritures du meme jour entre elles -> decaisse effondre, marges faussees.
+          var yearFEC = new Date().getFullYear();
+          var pFec = fetchAllRows(function() {
+            return supabase.from("ecritures_compta")
+              .select("date_ecriture,compte_code,debit,credit,lettrage,libelle,journal_code,piece")
+              .in("exercice", [yearFEC - 1, yearFEC])
+              .or("compte_code.like.512%,compte_code.like.401%,compte_code.like.6%,compte_code.like.7%,compte_code.like.2%,compte_code.like.16%,compte_code.like.455%")
+              .order("id");
+          }, 50000).catch(function(e) { return { data: null, error: e }; });
+          // Consommations carburant (pour le cout/m par machine)
+          var pCarb = fetchAllRows(function() { return supabase.from("consommations_carburant").select("id,sondeuse_code,date_consommation,quantite_l,rapport_id").order("date_consommation", { ascending: false }).order("id"); })
+            .catch(function(e) { return { data: null, error: e }; });
           // Tables cumulatives (interventions, releves horametre, pieces,
           // saisies...) : pagination fetchAllRows + tri stable, cap 1000 sinon.
           const [eqRes, pcRes, plRes, inRes, rlRes, peRes, paRes, chRes, saRes, dcRes, rnRes, auRes] = await Promise.all([
@@ -50512,19 +50567,8 @@
           var emRes = { data: [], error: null };
           var cfRes = { data: [], error: null };
           var blRes = { data: [], error: null };
-          try {
-            var results = await Promise.all([
-              fetchAllRows(function() { return supabase.from("affectations").select("*").order("id"); }),
-              supabase.from("paliers_primes").select("*").order("site").order("seuil_mh"),
-              fetchAllRows(function() { return supabase.from("chantier_equipements").select("*").order("id"); }),
-              supabase.from("demandes_financement").select("*").order("created_at", { ascending: false }),
-              fetchAllRows(function() { return supabase.from("releves_journaliers").select("*").order("date_releve", { ascending: false }).order("id"); }),
-              // Rapports forage : light fetch (sans signatures lourdes en base64)
-              fetchAllRows(function() { return supabase.from("rapports_forage").select("id,date_rapport,sondeuse_code,equipement_id,chantier_id,client,lieu,quart,equipe,horametre,sondages,activites,remarques,consommables_perdus,controles_ok,total_metres,total_heures,personnel_id,statut,created_at,non_productif,motif_non_productif").order("date_rapport", { ascending: false }).order("id"); }),
-              supabase.from("emprunts").select("*").order("date_debut", { ascending: false }),
-              supabase.from("charges_fixes").select("*").order("categorie").order("libelle"),
-              supabase.from("bug_logs").select("*").order("created_at", { ascending: false }).limit(500),
-            ]);
+          var results = await pBloc2;
+          if (results) {
             afRes = results[0];
             ppRes = results[1];
             ceRes = results[2];
@@ -50534,7 +50578,7 @@
             emRes = results[6];
             cfRes = results[7];
             blRes = results[8];
-          } catch(e) { console.error("Tables planning/primes non disponibles:", e.message); }
+          }
           if (eqRes.error) throw eqRes.error;
           if (pcRes.error) throw pcRes.error;
           if (plRes.error) throw plRes.error;
@@ -50589,37 +50633,15 @@
           setDbEmprunts(emRes.data || []);
           setDbChargesFixes(cfRes.data || []);
           setDbBugLogs(blRes.data || []);
-          // Ecritures FEC (couts reels) : 512* banque + 401* fournisseurs + 6* charges,
-          // annee en cours + N-1. Pagine (classe 6 depasse la limite serveur de 1000).
-          try {
-            var yearFEC = new Date().getFullYear();
-            var ecrAll = []; var fromFEC = 0;
-            while (ecrAll.length < 50000) {
-              // journal_code + piece sont INDISPENSABLES : ils identifient la piece
-              // comptable, seule cle qui permette de reconnaitre un virement interne
-              // SG <-> BCI (meme piece, un debit 512 et un credit 512). Sans eux, le
-              // regroupement retombe sur la DATE et neutralise a tort toutes les
-              // ecritures du meme jour entre elles -> decaisse effondre, marges faussees.
-              var ecrRes = await supabase.from("ecritures_compta")
-                .select("date_ecriture,compte_code,debit,credit,lettrage,libelle,journal_code,piece")
-                .in("exercice", [yearFEC - 1, yearFEC])
-                .or("compte_code.like.512%,compte_code.like.401%,compte_code.like.6%,compte_code.like.7%,compte_code.like.2%,compte_code.like.16%,compte_code.like.455%")
-                .order("id")
-                .range(fromFEC, fromFEC + 999);
-              if (ecrRes.error) { console.warn("Table ecritures_compta:", ecrRes.error.message); break; }
-              if (!ecrRes.data || ecrRes.data.length === 0) break;
-              ecrAll.push.apply(ecrAll, ecrRes.data);
-              if (ecrRes.data.length < 1000) break;
-              fromFEC += 1000;
-            }
-            setDbEcrCompta(ecrAll);
-          } catch (e) { console.warn("Fetch ecritures_compta:", e.message); }
-          // Consommations carburant (pour le cout/m par machine)
-          try {
-            var carbRes = await fetchAllRows(function() { return supabase.from("consommations_carburant").select("id,sondeuse_code,date_consommation,quantite_l,rapport_id").order("date_consommation", { ascending: false }).order("id"); });
-            if (carbRes.error) { console.warn("Table consommations_carburant:", carbRes.error.message); }
-            else setDbCarburants(carbRes.data || []);
-          } catch (e) { console.warn("Fetch consommations_carburant:", e.message); }
+          // Ecritures FEC + carburant : lectures lancees au debut, en parallele du reste. FEC en
+          // echec en cours de route : on garde les pages deja lues (comme avant).
+          var ecrRes = await pFec;
+          if (ecrRes.error) console.warn("Table ecritures_compta:", ecrRes.error.message || ecrRes.error);
+          if (ecrRes.data) setDbEcrCompta(ecrRes.data);
+          var carbRes = await pCarb;
+          if (carbRes.error) console.warn("Table consommations_carburant:", carbRes.error.message || carbRes.error);
+          else setDbCarburants(carbRes.data || []);
+          console.info("[chargement] donnees pretes en " + (Date.now() - t0Chargement) + " ms");
           // Chargement complet reussi : on efface l'etat d'erreur
           loadRetryRef.current = 0;
           setLoadError(null);
@@ -50650,7 +50672,7 @@
           // pagine au boot par un maximum de 1000 lignes des le 1er evenement.
           fetchAllRows(function() {
             return supabase.from("rapports_forage")
-              .select("id,date_rapport,sondeuse_code,equipement_id,chantier_id,client,lieu,quart,equipe,horametre,sondages,activites,remarques,consommables_perdus,controles_ok,total_metres,total_heures,personnel_id,statut,created_at,non_productif,motif_non_productif")
+              .select(RF_COLS_LEGERES)
               .order("date_rapport", { ascending: false }).order("id");
           }).then(res => { if (res.data && !res.error) setDbRapportsForage(res.data); });
         }
@@ -50858,19 +50880,12 @@
             });
           },
           rapports_forage: function() {
-            (async function() {
-              var all = []; var f = 0; var echec = false;
-              while (all.length < 50000) {
-                var r = await supabase.from("rapports_forage").select("*").order("date_rapport", { ascending: false }).order("id").range(f, f + 999);
-                // ERREUR : on garde l'etat precedent (cf. affectations) - une
-                // liste partielle faussait planning, primes ET stats.
-                if (r.error || !r.data) { echec = true; break; }
-                all = all.concat(r.data);
-                if (r.data.length < 1000) break;
-                f += 1000;
-              }
-              if (!echec) setDbRapportsForage(all);
-            })();
+            // Colonnes legeres (avant : select("*") = 18,7 Mo de signatures retelecharges a CHAQUE
+            // rapport envoye ou modifie). ERREUR : on garde l'etat precedent (cf. affectations) -
+            // une liste partielle faussait planning, primes ET stats.
+            fetchAllRows(function() { return supabase.from("rapports_forage").select(RF_COLS_LEGERES).order("date_rapport", { ascending: false }).order("id"); }).then(function(r) {
+              if (!r.error && r.data) setDbRapportsForage(r.data);
+            });
           },
           releves_horametre: function() {
             fetchAllRows(function() { return supabase.from("releves_horametre").select("*").order("date_releve", { ascending: false }).order("id"); }).then(res => {
