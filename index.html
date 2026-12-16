@@ -2627,6 +2627,10 @@
             else congeTous[dA] = true;
           } else if (tA !== "ferie") autreTous[dA] = true; // travail, maladie, chomage... : la semaine n'est pas un conge complet
         });
+        // Vendredi / samedi NON DECOMPTES (retires au Planning, clic gomme) : comme un jour
+        // d'activite, ils arretent la suite du conge et sortent du sans solde
+        var ndEmp = nonDecomptesDe(deps.cpNonDecomptes, emp);
+        Object.keys(ndEmp).forEach(function(dN) { if (!congeTous[dN]) autreTous[dN] = true; });
         // Conge SANS SOLDE : tous les jours OUVRABLES couverts par la demande (vendredi et samedi
         // compris, comme un conge paye : 2026-12-16), sauf jour d'activite au planning
         Object.keys(ssCouvreEmp).forEach(function(dS) {
@@ -2826,7 +2830,7 @@
           });
           var videST = function(dS) {
             if (dS < debutISO || dS > finISO || dS >= aujST) return false;
-            if (affParDate[dS] || relST[dS] || feriesTous[dS] || cpOuvrables[dS] || sansSoldeMois[dS] || datesMal[dS]) return false;
+            if (affParDate[dS] || relST[dS] || feriesTous[dS] || cpOuvrables[dS] || sansSoldeMois[dS] || datesMal[dS] || ndEmp[dS]) return false;
             if (!dansFenetreEmploi(emp, dS)) return false;
             var iS = cgEmp ? cgEmp[dS] : null;
             return !(iS && iS.statut === "approuvee");
@@ -3062,6 +3066,7 @@
               personnel: loadPersonnelFromParametres(ctx.parametres).filter(function(p) { return !p.roleMecanicien; }),
               affectations: ctx.dbAffectations || [],
               demandesConge: res[1].data || [],
+              cpNonDecomptes: lireCpNonDecomptes(ctx.parametres),
               chantiers: ctx.dbChantiers || [],
               paliers: ctx.dbPaliers || [],
               saisies: ctx.dbSaisies || {},
@@ -18470,6 +18475,38 @@
       });
       return out;
     }
+    // ── VENDREDI / SAMEDI NON DECOMPTES (Tomy 2026-12-17) ── quand le conge n'est pas du ressort
+    // du gars (chantier arrete, conge impose...), le bureau retire au Planning (clic gomme) le
+    // vendredi + samedi d'un week-end souligne : ni conge paye, ni sans solde (solde, paie, APP
+    // Employes). Stockage 0 SQL : parametres "cp_non_decomptes" = { emp: { <code fiche> :
+    // { "AAAA-MM-JJ": 1 } } }. Un jour non decompte se comporte comme un jour d'activite : il
+    // ARRETE la suite du conge (joursCpOuvrables) et sort de la couverture sans solde.
+    var CP_NON_DECOMPTES_CAT = "cp_non_decomptes";
+    function cleCpNonDecompte(emp) { return emp && emp.code ? String(emp.code) : "id:" + (emp ? emp.id : ""); }
+    function parserCpNonDecomptes(valeur) {
+      var v = valeur;
+      try { if (typeof v === "string") v = JSON.parse(v); } catch (e) { return {}; }
+      return (v && v.emp && typeof v.emp === "object") ? v.emp : {};
+    }
+    // Depuis ctx.parametres (ecrans charges) -> { <cle> : { "AAAA-MM-JJ": 1 } }
+    function lireCpNonDecomptes(parametres) {
+      var row = (parametres || []).find(function(p) { return p && p.categorie === CP_NON_DECOMPTES_CAT; });
+      return row ? parserCpNonDecomptes(row.valeur) : {};
+    }
+    // Depuis la base (ecrans qui n'ont pas les parametres) ; {} si illisible
+    function lireCpNonDecomptesDb() {
+      return supabase.from("parametres").select("valeur").eq("categorie", CP_NON_DECOMPTES_CAT).order("id").limit(1).then(function(res) {
+        return (res.error || !res.data || !res.data.length) ? {} : parserCpNonDecomptes(res.data[0].valeur);
+      }, function() { return {}; });
+    }
+    function nonDecomptesDe(nd, emp) { return (nd && emp && nd[cleCpNonDecompte(emp)]) || {}; }
+    // Vendredi + samedi du week-end qui contient dateStr (vendredi ou samedi)
+    function finDeSemaineCp(dateStr) {
+      var d = new Date(dateStr + "T00:00:00");
+      if (d.getDay() === 6) d.setDate(d.getDate() - 1);
+      var sam = new Date(d.getTime()); sam.setDate(sam.getDate() + 1);
+      return [localISODate(d), localISODate(sam)];
+    }
     // CONGE SANS SOLDE approuve : jours couverts = toute la periode, du premier jour d'absence a la
     // veille de la reprise (vendredis et samedis compris). { personnel_id: { "AAAA-MM-JJ": true } }
     function couvertureSansSolde(demandes, personnel) {
@@ -18521,7 +18558,8 @@
     // aPoser : jours qu'on s'apprete a peindre / approuver -> nouveaux = jours de conge paye qu'ils
     // AJOUTENT (vendredi / samedi de suite compris, marques dans suite). Retourne null si
     // Cortex-Paies n'a rien publie pour ce salarie (solde inconnu : on previent, on ne bloque pas).
-    function soldeCpDisponible(emp, soldesCp, affectations, demandes, personnel, aPoser) {
+    // nonDec : facultatif, jours non decomptes du salarie (nonDecomptesDe)
+    function soldeCpDisponible(emp, soldesCp, affectations, demandes, personnel, aPoser, nonDec) {
       var sal = (soldesCp && soldesCp.salaries && emp && emp.code) ? soldesCp.salaries[String(emp.code)] : null;
       var solde = sal ? parseFloat(sal.solde) : NaN;
       if (!sal || isNaN(solde)) return null;
@@ -18543,6 +18581,8 @@
         if (!iD || iD.statut !== "approuvee" || tD.indexOf("maladie") >= 0 || tD.indexOf("sans") >= 0) return;
         conge[dD] = true; delete autre[dD];
       });
+      // Vendredi / samedi non decomptes : arretent la suite du conge
+      Object.keys(nonDec || {}).forEach(function(dN) { if (!conge[dN]) autre[dN] = true; });
       var ssE = couvertureSansSolde(demandes || [], personnel || [])[emp.id] || {};
       var avant = joursCpOuvrables(conge, autre, feries, depuis, finS, null, ssE);
       var nAvant = Object.keys(avant).length;
@@ -18620,10 +18660,11 @@
         return Promise.all([
           fetchAllRows(function() { return supabase.from("affectations").select("*").eq("personnel_id", emp.id).gte("date_affectation", depuis).order("id"); }),
           fetchAllRows(function() { return supabase.from("affectations").select("*").eq("type_jour", "ferie").gte("date_affectation", depuis).order("id"); }),
-          fetchAllRows(function() { return supabase.from("demandes_conge").select("id,demandeur_id,type_conge,nombre_jours,date_debut,date_reprise,statut").in("demandeur_id", ids).eq("statut", "approuvee").order("id"); })
+          fetchAllRows(function() { return supabase.from("demandes_conge").select("id,demandeur_id,type_conge,nombre_jours,date_debut,date_reprise,statut").in("demandeur_id", ids).eq("statut", "approuvee").order("id"); }),
+          lireCpNonDecomptesDb()
         ]).then(function(r) {
           if (r[0].error || r[1].error || r[2].error) throw new Error((r[0].error || r[1].error || r[2].error).message);
-          return { soldes: soldes, affectations: (r[0].data || []).concat(r[1].data || []).map(affectationFromDb), demandes: r[2].data || [] };
+          return { soldes: soldes, affectations: (r[0].data || []).concat(r[1].data || []).map(affectationFromDb), demandes: r[2].data || [], nonDec: nonDecomptesDe(r[3], emp) };
         });
       });
     }
@@ -23684,6 +23725,8 @@
         return function() { annuleS = true; };
       }, []);
       var ssCouvrePe = React.useMemo(function() { return couvertureSansSolde(congesPe, personnel); }, [congesPe, personnel]);
+      // Vendredis / samedis NON DECOMPTES (clic gomme) : { <code fiche> : { "AAAA-MM-JJ": 1 } }
+      var ndPe = React.useMemo(function() { return lireCpNonDecomptes(ctx.parametres); }, [ctx.parametres]);
       var soldeCpParEmpPe = React.useMemo(function() {
         var out = {};
         if (!soldesCpPe) return out;
@@ -23694,13 +23737,14 @@
           else { var kA = String(a.personnelId); if (!parEmp[kA]) parEmp[kA] = []; parEmp[kA].push(a); }
         });
         (personnel || []).forEach(function(emp) {
-          out[emp.id] = soldeCpDisponible(emp, soldesCpPe, (parEmp[String(emp.id)] || []).concat(feriesL), congesPe, personnel, null);
+          out[emp.id] = soldeCpDisponible(emp, soldesCpPe, (parEmp[String(emp.id)] || []).concat(feriesL), congesPe, personnel, null, nonDecomptesDe(ndPe, emp));
         });
         return out;
-      }, [soldesCpPe, affectations, congesPe, personnel]);
-      // Jours comptes en conge paye dans le mois affiche (vendredi / samedi de suite soulignes)
-      var cpMoisPe = React.useMemo(function() {
-        var outM = {}, feriesM = {}, parEmpM = {};
+      }, [soldesCpPe, affectations, congesPe, personnel, ndPe]);
+      // Jours comptes en conge paye dans le mois affiche (vendredi / samedi de suite soulignes) ;
+      // brut = sans les vendredis / samedis non decomptes (pour afficher le « 0 » retirable)
+      var cpMoisDeuxPe = React.useMemo(function() {
+        var outM = {}, outB = {}, feriesM = {}, parEmpM = {};
         var debM = localISODate(new Date(year, monthIdx, 1)), finM = localISODate(new Date(year, monthIdx + 1, 0));
         (affectations || []).forEach(function(a) {
           if (!a || !a.dateAffectation) return;
@@ -23710,11 +23754,73 @@
           if (!parEmpM[kA]) parEmpM[kA] = { c: {}, a: {} };
           if (tA === "conge") parEmpM[kA].c[dA] = true; else parEmpM[kA].a[dA] = true;
         });
+        var empParIdM = {};
+        (personnel || []).forEach(function(p) { if (p && p.id != null) empParIdM[String(p.id)] = p; });
         Object.keys(parEmpM).forEach(function(kE) {
-          outM[kE] = joursCpOuvrables(parEmpM[kE].c, parEmpM[kE].a, feriesM, debM, finM, null, ssCouvrePe[kE] || {});
+          outB[kE] = joursCpOuvrables(parEmpM[kE].c, parEmpM[kE].a, feriesM, debM, finM, null, ssCouvrePe[kE] || {});
+          var ndE = nonDecomptesDe(ndPe, empParIdM[kE]);
+          if (!Object.keys(ndE).length) { outM[kE] = outB[kE]; return; }
+          var aN = Object.assign({}, parEmpM[kE].a);
+          Object.keys(ndE).forEach(function(dN) { if (!parEmpM[kE].c[dN]) aN[dN] = true; });
+          outM[kE] = joursCpOuvrables(parEmpM[kE].c, aN, feriesM, debM, finM, null, ssCouvrePe[kE] || {});
         });
-        return outM;
-      }, [affectations, ssCouvrePe, year, monthIdx]);
+        return { avec: outM, brut: outB };
+      }, [affectations, ssCouvrePe, year, monthIdx, ndPe, personnel]);
+      var cpMoisPe = cpMoisDeuxPe.avec, cpMoisBrutPe = cpMoisDeuxPe.brut;
+      function nonDecompteJourPe(empId, dateStr) {
+        var empN = (personnel || []).find(function(p) { return p.id === empId; });
+        return !!(empN && nonDecomptesDe(ndPe, empN)[dateStr]);
+      }
+      // Case vendredi / samedi VIDE comptee (ou retiree) avec un conge : la gomme la (re)decompte
+      function finSemaineDecomptablePe(empId, dateStr) {
+        var dowF = new Date(dateStr + "T00:00:00").getDay();
+        if (dowF !== 5 && dowF !== 6) return false;
+        if (affMap[empId + "-" + dateStr]) return false;
+        if (nonDecompteJourPe(empId, dateStr)) return true;
+        return !!((cpMoisBrutPe[empId] && cpMoisBrutPe[empId][dateStr]) || (ssCouvrePe[empId] && ssCouvrePe[empId][dateStr]));
+      }
+      // Clic gomme : vendredi + samedi du week-end retires du decompte (ou re-decomptes). Lecture
+      // fraiche en base puis ecriture de la seule entree du salarie (jamais d'ecrasement aveugle).
+      var _ndEnCoursPe = useState(false); var ndEnCoursPe = _ndEnCoursPe[0], setNdEnCoursPe = _ndEnCoursPe[1];
+      function basculerNonDecomptePe(empId, dateStr) {
+        if (ndEnCoursPe) return;
+        var empB = (personnel || []).find(function(p) { return p.id === empId; });
+        if (!empB) return;
+        var we = finDeSemaineCp(dateStr);
+        if (moisPasseVerrouille(we[0]) || (we[1].substring(0, 7) !== we[0].substring(0, 7) && moisPasseVerrouille(we[1]))) return;
+        var cleB = cleCpNonDecompte(empB), nomB = nomEmpPe(empB);
+        var retirer = nonDecompteJourPe(empId, dateStr);
+        var frB = function(ds) { return ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."][new Date(ds + "T00:00:00").getDay()] + " " + ds.substring(8, 10) + "/" + ds.substring(5, 7); };
+        setNdEnCoursPe(true);
+        supabase.from("parametres").select("id,valeur").eq("categorie", CP_NON_DECOMPTES_CAT).order("id").limit(1).then(function(res) {
+          if (res.error) throw new Error(res.error.message);
+          var row = res.data && res.data[0];
+          var obj = { emp: row ? parserCpNonDecomptes(row.valeur) : {} };
+          var m = Object.assign({}, obj.emp[cleB] || {});
+          we.forEach(function(dW) {
+            if (retirer) delete m[dW];
+            else if (!affMap[empId + "-" + dW]) m[dW] = 1; // un samedi travaille n'a rien a retirer
+          });
+          if (Object.keys(m).length) obj.emp[cleB] = m; else delete obj.emp[cleB];
+          var jsonV = JSON.stringify(obj);
+          var ecriture = row
+            ? supabase.from("parametres").update({ valeur: jsonV }).eq("id", row.id).select()
+            : supabase.from("parametres").insert({ categorie: CP_NON_DECOMPTES_CAT, valeur: jsonV, ordre: 0 }).select();
+          return ecriture.then(function(w) {
+            if (w.error) throw new Error(w.error.message);
+            if (!w.data || !w.data.length) throw new Error("ecriture refusee (droits)");
+            var ligne = w.data[0];
+            if (ctx.setParametres) ctx.setParametres(function(prev) {
+              var liste = (prev || []).slice(), iL = liste.findIndex(function(p) { return p && p.id === ligne.id; });
+              if (iL >= 0) liste[iL] = Object.assign({}, liste[iL], { valeur: ligne.valeur }); else liste.push(ligne);
+              return liste;
+            });
+            if (ctx.showToast) ctx.showToast(nomB + " : " + frB(we[0]) + " et " + frB(we[1]) + (retirer ? " de nouveau decomptes" : " ne sont plus decomptes (ni solde, ni paie)"), "success");
+          });
+        }).catch(function(e) {
+          alert("Rien n'a change : " + (e.message || e));
+        }).then(function() { setNdEnCoursPe(false); });
+      }
       var traitCongePe = React.useRef(null); // { empId: { "AAAA-MM-JJ": true } } : cases du trait en cours
       var _traitTickPe = useState(0); var setTraitTickPe = _traitTickPe[1];
       var _soldeFilePe = useState([]); var soldeFilePe = _soldeFilePe[0], setSoldeFilePe = _soldeFilePe[1];
@@ -23750,7 +23856,7 @@
           if (!emp) return;
           var jours = Object.keys(tF[kE]).sort();
           var nomE = ((emp.prenom || "") + " " + (emp.nom || "")).trim();
-          var calc = soldesCpPe ? soldeCpDisponible(emp, soldesCpPe, affectations, congesPe, personnel, jours) : null;
+          var calc = soldesCpPe ? soldeCpDisponible(emp, soldesCpPe, affectations, congesPe, personnel, jours, nonDecomptesDe(ndPe, emp)) : null;
           if (!calc) {
             poserCongesPe(emp.id, jours);
             if (ctx.showToast) ctx.showToast("Solde de conges inconnu pour " + nomE + " (pas encore publie par Cortex-Paies) : conge pose sans controle", "info");
@@ -23803,6 +23909,8 @@
             var dA = String(a.dateAffectation).substring(0, 10);
             if ((a.typeJour || "travail") !== "ferie" && !peints[dA]) autresE[dA] = true;
           });
+          // Vendredi / samedi non decomptes : hors du sans solde aussi
+          Object.keys(nonDecomptesDe(ndPe, emp)).forEach(function(dN) { if (!peints[dN]) autresE[dN] = true; });
           var retenus = Object.keys(joursCpOuvrables(peints, autresE, feriesS, jours[0], "9999-12-31", null, ssCouvrePe[emp.id] || {})).sort();
           if (!retenus.length) {
             if (ctx.showToast) ctx.showToast(nomE + " : aucun jour ouvrable dans le trait (dimanche, ferie ou deja sans solde) - rien n'est pose", "info");
@@ -24426,6 +24534,13 @@
         // (avant : le pinceau ecrasait la ligne conge en silence, la case
         // restait affichee "C" mais les primes comptaient un jour travaille)
         // ... sauf un conge SANS SOLDE pose depuis le planning : la gomme le retire (toute la periode)
+        // Vendredi / samedi souligne (suite d'un conge ou sans solde) : clic gomme = ne pas le
+        // decompter (re-clic : le decompter de nouveau). Jamais au balayage (handleCellEnter).
+        if (brush === "eraser" && finSemaineDecomptablePe(empId, dateStr)) {
+          setPainting(false);
+          basculerNonDecomptePe(empId, dateStr);
+          return;
+        }
         if (brush === "eraser") {
           var ssPlanning = demandeSsPlanningPe(empId, dateStr);
           if (ssPlanning) { setPainting(false); retirerSansSoldePe(ssPlanning, empId); return; }
@@ -24610,6 +24725,10 @@
             h("span", { style: { width: 16, height: 15, borderRadius: 4, background: "rgba(6,182,212,0.16)", border: "1.5px dashed #06b6d4", display: "inline-block" } }), "Conge demande (en attente)"),
           h("span", { style: { display: "flex", alignItems: "center", gap: 6 } },
             h("span", { style: { width: 16, height: 15, borderRadius: 4, background: "repeating-linear-gradient(45deg, #7c3aed, #7c3aed 3px, #5b21b6 3px, #5b21b6 6px)", display: "inline-block" } }), "Conge sans solde"),
+          h("span", { style: { display: "flex", alignItems: "center", gap: 6 }, title: "Vendredi / samedi souligne = compte avec le conge. Clic avec Effacer dessus : ne pas le decompter (ni solde, ni paie)." },
+            h("span", { style: { width: 16, height: 15, borderRadius: 4, background: "rgba(255,255,255,0.06)", boxShadow: "inset 0 -3px 0 #06b6d4", display: "inline-block" } }), "Vendredi / samedi decompte"),
+          h("span", { style: { display: "flex", alignItems: "center", gap: 6 } },
+            h("span", { style: { width: 15, height: 15, borderRadius: "50%", border: "1.5px dashed #94a3b8", color: "#cbd5e1", fontSize: 8.5, fontWeight: 800, display: "inline-flex", alignItems: "center", justifyContent: "center" } }, "0"), "Non decompte (clic Effacer)"),
           h("span", { style: { display: "flex", alignItems: "center", gap: 6 } },
             h("span", { style: { width: 16, height: 15, borderRadius: 4, background: "#7c3aed", border: "1.5px dashed #f59e0b", display: "inline-block" } }), "Conflit : planifie + conge demande"),
           h("span", { style: { display: "flex", alignItems: "center", gap: 6 } },
@@ -24896,16 +25015,24 @@
                     // ── Conge SANS SOLDE (demande approuvee) et suite de conge (vendredi /
                     // samedi sans travail comptes avec le conge, comme sur la fiche de paie) ──
                     var ssJourPe = !!(ssCouvrePe[emp.id] && ssCouvrePe[emp.id][dateStr]);
+                    var finSemCpPe = dowCell === 5 || dowCell === 6;
+                    var ndJourPe = finSemCpPe && !cellColor && !cgInfo && nonDecompteJourPe(emp.id, dateStr)
+                      && (ssJourPe || (cpMoisBrutPe[emp.id] && cpMoisBrutPe[emp.id][dateStr]));
                     if (ssJourPe && (currentType === "conge" || cgApprouve)) {
                       cellStyle.background = "repeating-linear-gradient(45deg, #7c3aed, #7c3aed 4px, #5b21b6 4px, #5b21b6 8px)";
                       cellStyle.opacity = 1; cellStyle.fontSize = 9; cellStyle.color = "white"; cellStyle.boxShadow = "none";
                       contenu = "SS"; tip = "Conge sans solde (non paye, retenu sur la paie)";
+                    } else if (ndJourPe) {
+                      // Retire du decompte au clic gomme : ni conge paye, ni sans solde
+                      cellStyle.opacity = 1;
+                      contenu = h("span", { style: { width: 17, height: 17, borderRadius: "50%", border: "1.5px dashed #94a3b8", color: "#cbd5e1", fontSize: 9, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center" } }, "0");
+                      tip = "Non decompte : ni conge paye, ni sans solde (retire avec Effacer). Clic avec Effacer : le decompter de nouveau.";
                     } else if (ssJourPe && !cellColor && !cgInfo && !jourTravailleCell && dowCell !== 0) {
                       cellStyle.boxShadow = "inset 0 -3px 0 #a78bfa"; cellStyle.opacity = 1;
-                      tip = "Compte en conge sans solde (pas de travail prevu ce jour)";
+                      tip = "Compte en conge sans solde (pas de travail prevu ce jour)" + (finSemCpPe ? ". Clic avec Effacer : ne pas decompter ce vendredi et ce samedi." : "");
                     } else if (!cellColor && !cgInfo && cpMoisPe[emp.id] && cpMoisPe[emp.id][dateStr]) {
                       cellStyle.boxShadow = "inset 0 -3px 0 #06b6d4"; cellStyle.opacity = 1;
-                      tip = "Compte en conge paye (suite du conge, pas de travail prevu ce jour)";
+                      tip = "Compte en conge paye (suite du conge, pas de travail prevu ce jour)" + (finSemCpPe ? ". Clic avec Effacer : ne pas decompter ce vendredi et ce samedi." : "");
                     }
                     if (enTraitCongePe(emp.id, dateStr)) {
                       var traitSsPe = traitModePe.current === "css";
@@ -36380,7 +36507,7 @@
         var nomS = ((empS.prenom || "") + " " + (empS.nom || "")).trim();
         chargerContexteSoldeCp(empS).then(function(cx) {
           setSoldeVerif(null);
-          var calc = soldeCpDisponible(empS, cx.soldes, cx.affectations, cx.demandes.filter(function(x) { return x.id !== c.id; }), [empS], joursS);
+          var calc = soldeCpDisponible(empS, cx.soldes, cx.affectations, cx.demandes.filter(function(x) { return x.id !== c.id; }), [empS], joursS, cx.nonDec);
           if (!calc) {
             if (showToast) showToast("Solde de conges inconnu pour " + nomS + " (pas encore publie par Cortex-Paies) : approuve sans controle", "info");
             updateCongeStatut(c.id, "approuvee");
