@@ -12352,6 +12352,7 @@
             : emis.map(function(x) {
                 var st = x.status === "pending_signature" ? { t: "A signer", bg: "rgba(6,182,212,0.15)", c: "#67e8f9" }
                   : x.status === "signed" ? { t: "Signe", bg: "rgba(34,197,94,0.15)", c: "#86efac" }
+                  : x.status === RH_STATUT_EFFACE ? { t: "Perime, efface - a renouveler", bg: "rgba(244,63,94,0.15)", c: "#fda4af" }
                   : { t: "Disponible", bg: "rgba(148,163,184,0.15)", c: "#cbd5e1" };
                 return h("div", { key: x.id, style: { display: "flex", alignItems: "center", gap: 8, fontSize: 12, padding: "7px 0", borderBottom: "1px solid rgba(255,255,255,0.05)", color: "#a1a1aa", flexWrap: "wrap" } },
                   h(Icon, { name: "file-text", size: 14, color: "#a1a1aa" }),
@@ -42623,6 +42624,7 @@
       { key: "habilitation",  label: "Habilitation electrique",      icon: "⚡", accent: "#f43f5e" },
       { key: "diplome",       label: "Diplome / Formation",          icon: "🎓", accent: "#8b5cf6" },
       { key: "id",            label: "Carte d'identite / Passeport", icon: "🆔", accent: "#64748b" },
+      { key: "passeport_securite", label: "Passeport securite",     icon: "", lucide: "shield-check", accent: "#38bdf8" },
       // Documents produits par l'agent RH (Personnel > Documents RH) : icone Lucide
       { key: "attestation",   label: "Attestation de travail",       icon: "", lucide: "badge-check", accent: "#22c55e" },
       { key: "certificat",    label: "Certificat de travail",        icon: "", lucide: "award", accent: "#22c55e" },
@@ -42633,6 +42635,51 @@
     ];
     function getRhDocTypeInfo(key) {
       return RH_DOC_TYPES.find(function(t) { return t.key === key; }) || RH_DOC_TYPES[RH_DOC_TYPES.length - 1];
+    }
+    // ── Pieces PERIMEES effacees (Tomy 2026-12-17) ── carte d'identite / passeport, permis de
+    // conduire, passeport securite : le fichier est supprime DEFINITIVEMENT le lendemain de la date
+    // d'expiration (APP Employes api/rh-purge-perimes : cron de minuit + ouverture du Coffre). La
+    // ligne reste en status "expire_efface" = demande « A renouveler », close au depot du nouveau.
+    // Contrats, fiches de paie, CACES, medecine, habilitations : jamais effaces (preuve historique).
+    var RH_TYPES_EFFACES_SI_PERIMES = ["id", "permis", "passeport_securite"];
+    var RH_STATUT_EFFACE = "expire_efface";
+    function rhTypeEffaceSiPerime(t) { return RH_TYPES_EFFACES_SI_PERIMES.indexOf(String(t || "")) >= 0; }
+    // r est-il une version PLUS RECENTE de la meme piece que d ? (meme regle que plusRecent
+    // d'api/rh-purge-perimes) : une piece renouvelee n'ouvre pas de demande « A renouveler »
+    function rhPlusRecent(d, r) {
+      if (!d || !r || r.id === d.id) return false;
+      if (r.personnel_code !== d.personnel_code || r.type_document !== d.type_document) return false;
+      var jr = r.date_expiration ? String(r.date_expiration).substring(0, 10) : "";
+      var jd = d.date_expiration ? String(d.date_expiration).substring(0, 10) : "";
+      if (jr) return jr > jd || (jr === jd && r.id > d.id);
+      return r.status !== RH_STATUT_EFFACE && r.id > d.id;
+    }
+    // Avance le passage du cron (meme regle) ; retourne le nombre de pieces effacees (0 si echec)
+    async function purgerRhPerimes() {
+      try {
+        var sessionRes = await supabase.auth.getSession();
+        var token = sessionRes && sessionRes.data && sessionRes.data.session && sessionRes.data.session.access_token;
+        if (!token) return 0;
+        var r = await fetch("https://employes-psi.vercel.app/api/rh-purge-perimes", {
+          method: "POST",
+          headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" },
+          body: "{}"
+        });
+        if (!r.ok) { console.warn("[rh-purge] HTTP", r.status); return 0; }
+        var data = await r.json();
+        return (data && data.nb) || 0;
+      } catch (e) {
+        console.warn("[rh-purge]", e.message);
+        return 0;
+      }
+    }
+    // Glisser-deposer : le glisse porte-t-il des FICHIERS (et pas du texte, une carte...) ?
+    function rhGlisseFichiers(e) {
+      var dt = e && e.dataTransfer;
+      return !!(dt && dt.types && Array.prototype.indexOf.call(dt.types, "Files") >= 0);
+    }
+    function rhFichiersAcceptes(fileList) {
+      return Array.prototype.slice.call(fileList || []).filter(function(f) { return isPdfFile(f) || isImageFile(f); });
     }
 
     // ─── Helper : generer URL signee pour preview/download ─────────────────
@@ -42731,12 +42778,14 @@
       return await blob.arrayBuffer();
     }
 
-    function RhDocUploadModal({ personnelCode, personnelNom, uploaderEmail, appUsers, onClose, onUploaded }) {
-      var _type = useState("contrat"); var typeDoc = _type[0]; var setTypeDoc = _type[1];
+    function RhDocUploadModal({ personnelCode, personnelNom, uploaderEmail, appUsers, onClose, onUploaded, initialFiles, initialType, lockType }) {
+      var _type = useState(initialType || "contrat"); var typeDoc = _type[0]; var setTypeDoc = _type[1];
       // Appareil sur lequel la signature aura lieu : "" = l'app de l'employe
       // lui-meme, sinon code d'un responsable (sa tablette recevra le doc)
       var _remisVia = useState(""); var remisVia = _remisVia[0]; var setRemisVia = _remisVia[1];
-      var _files = useState([]); var files = _files[0]; var setFiles = _files[1];
+      var _files = useState(initialFiles || []); var files = _files[0]; var setFiles = _files[1];
+      var _survolZone = useState(false); var survolZone = _survolZone[0]; var setSurvolZone = _survolZone[1];
+      var choixFichiersRef = React.useRef(null);
       var _combining = useState(false); var combining = _combining[0]; var setCombining = _combining[1];
       var _emission = useState(""); var dateEmission = _emission[0]; var setDateEmission = _emission[1];
       var _expir = useState(""); var dateExpir = _expir[0]; var setDateExpir = _expir[1];
@@ -42746,9 +42795,23 @@
       var _saving = useState(false); var saving = _saving[0]; var setSaving = _saving[1];
       var _err = useState(null); var err = _err[0]; var setErr = _err[1];
 
+      // Choix ou glisser : les fichiers s'AJOUTENT (retrait / ordre dans la liste ci-dessous)
+      function ajouterFichiers(fl) {
+        if (!fl.length) return;
+        setErr(null);
+        setFiles(function(prev) { return prev.concat(fl); });
+      }
       function handleFileChange(e) {
-        var fl = Array.from(e.target.files || []);
-        setFiles(fl);
+        ajouterFichiers(Array.from(e.target.files || []));
+        e.target.value = "";
+      }
+      function deposerFichiers(e) {
+        if (!rhGlisseFichiers(e)) return;
+        e.preventDefault(); e.stopPropagation();
+        setSurvolZone(false);
+        var fl = rhFichiersAcceptes(e.dataTransfer.files);
+        if (!fl.length) { setErr("Seuls les PDF et les photos sont acceptes"); return; }
+        ajouterFichiers(fl);
       }
       function removeFileAt(idx) {
         setFiles(files.filter(function(_, i) { return i !== idx; }));
@@ -42768,6 +42831,10 @@
       async function handleUpload() {
         if (files.length === 0) { setErr("Choisis au moins un fichier"); return; }
         if (!personnelCode) { setErr("Code employe manquant"); return; }
+        if (rhTypeEffaceSiPerime(typeDoc)) {
+          if (!dateExpir) { setErr("Date d'expiration obligatoire pour ce document : il est efface automatiquement le lendemain de cette date."); return; }
+          if (dateExpir < localISODate()) { setErr("Ce document est deja perime (expire le " + dateExpir.split("-").reverse().join("/") + ") : il serait efface aussitot. Depose le document en cours de validite."); return; }
+        }
         setSaving(true); setErr(null);
         try {
           var fileToUpload;
@@ -42830,17 +42897,32 @@
         setSaving(false);
       }
 
-      return h(Modal, { title: "Ajouter un document RH", onClose: onClose, size: 620 },
-        h("div", { style: { display: "flex", flexDirection: "column", gap: 14 } },
+      var typeAuto = rhTypeEffaceSiPerime(typeDoc);
+      return h(Modal, { title: lockType ? "Deposer le nouveau document - " + (personnelNom || "") : "Ajouter un document RH", onClose: onClose, size: 620 },
+        // Un fichier lache n'importe ou dans la fenetre est ajoute (pas seulement sur la zone)
+        h("div", { style: { display: "flex", flexDirection: "column", gap: 14 },
+          onDragOver: function(e) { if (rhGlisseFichiers(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } },
+          onDrop: deposerFichiers },
           err ? h("div", { style: { padding: 10, borderRadius: 6, background: "rgba(244,63,94,0.15)", color: "#fda4af", fontSize: 12.5 } }, err) : null,
           h(FormField, { label: "Type de document" },
-            h("select", { value: typeDoc, onChange: function(e) { setTypeDoc(e.target.value); }, style: selectStyle },
+            h("select", { value: typeDoc, disabled: !!lockType, onChange: function(e) { setTypeDoc(e.target.value); setErr(null); }, style: Object.assign({}, selectStyle, lockType ? { opacity: 0.75 } : {}) },
               RH_DOC_TYPES.map(function(t) { return h("option", { key: t.key, value: t.key }, t.label); })
             )
           ),
           h(FormField, { label: "Fichier(s) - PDF ou plusieurs images (combinees en 1 PDF), max 10 Mo total" },
-            h("input", { type: "file", accept: "application/pdf,image/*", multiple: true, onChange: handleFileChange,
-              style: { width: "100%", padding: 8, background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.10)", color: "#fafafa", borderRadius: 6, fontSize: 13, fontFamily: "inherit" } })
+            h("div", {
+              onClick: function() { if (choixFichiersRef.current) choixFichiersRef.current.click(); },
+              onDragEnter: function(e) { if (rhGlisseFichiers(e)) setSurvolZone(true); },
+              onDragOver: function(e) { if (rhGlisseFichiers(e)) { e.preventDefault(); if (!survolZone) setSurvolZone(true); } },
+              onDragLeave: function(e) { if (!e.currentTarget.contains(e.relatedTarget)) setSurvolZone(false); },
+              onDrop: deposerFichiers,
+              style: { border: "2px dashed " + (survolZone ? "#a5b4fc" : "rgba(129,140,248,0.55)"), borderRadius: 12, padding: "20px 14px", textAlign: "center", cursor: "pointer", color: "#c7d2fe", background: survolZone ? "rgba(99,102,241,0.12)" : "transparent", transition: "all 0.15s" }
+            },
+              h(Icon, { name: "upload", size: 20, color: "#a5b4fc" }),
+              h("div", { style: { fontWeight: 800, fontSize: 14, marginTop: 4 } }, "Glisse tes fichiers ici"),
+              h("div", { style: { fontSize: 11.5, color: "#a1a1aa", marginTop: 3 } }, "ou clique pour choisir - PDF ou photos (plusieurs photos = 1 seul PDF)")
+            ),
+            h("input", { ref: choixFichiersRef, type: "file", accept: "application/pdf,image/*", multiple: true, onChange: handleFileChange, style: { display: "none" } })
           ),
           // Apercu des fichiers selectionnes + reorganisation
           files.length > 0 ? h("div", { style: { padding: 10, borderRadius: 8, background: "rgba(99,102,241,0.05)", border: "1px solid rgba(99,102,241,0.20)" } },
@@ -42868,8 +42950,10 @@
           ) : null,
           h("div", { className: "grid-2-col-mobile", style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 } },
             h(FormField, { label: "Date d'emission (optionnel)" }, h("input", { type: "date", value: dateEmission, onChange: function(e) { setDateEmission(e.target.value); }, style: inputStyle })),
-            h(FormField, { label: "Date d'expiration (optionnel)" }, h("input", { type: "date", value: dateExpir, onChange: function(e) { setDateExpir(e.target.value); }, style: inputStyle }))
+            h(FormField, { label: typeAuto ? "Date d'expiration (obligatoire)" : "Date d'expiration (optionnel)" }, h("input", { type: "date", value: dateExpir, onChange: function(e) { setDateExpir(e.target.value); setErr(null); }, style: Object.assign({}, inputStyle, typeAuto && !dateExpir ? { borderColor: "rgba(251,113,133,0.7)" } : {}) }))
           ),
+          typeAuto ? h("div", { style: { fontSize: 11.5, lineHeight: 1.5, padding: "8px 10px", borderRadius: 8, background: "rgba(244,63,94,0.08)", border: "1px solid rgba(244,63,94,0.30)", color: "#fecdd3" } },
+            getRhDocTypeInfo(typeDoc).label + " : le fichier sera ", h("b", null, "efface definitivement"), " le lendemain de cette date, et le coffre demandera le nouveau document.") : null,
           h(FormField, { label: "Notes internes (optionnel)" },
             h("textarea", { value: notes, onChange: function(e) { setNotes(e.target.value); }, rows: 2, style: Object.assign({}, inputStyle, { resize: "vertical", minHeight: 50 }) })
           ),
@@ -43044,7 +43128,19 @@
       var firstActif = personnelList.find(function(p) { return isActiveEmploye(p); });
       var _sel = useState(isRH ? (firstActif && firstActif.code) : (ownPersonnel && ownPersonnel.code));
       var selectedCode = _sel[0]; var setSelectedCode = _sel[1];
-      var _docs = useState([]); var docs = _docs[0]; var setDocs = _docs[1];
+      var _docs = useState([]); var docsBrutsRh = _docs[0]; var setDocs = _docs[1];
+      // Pieces perimees dont le fichier a ete efface : hors des listes, comptes et echeances ;
+      // elles forment les demandes « A renouveler »
+      var docs = docsBrutsRh.filter(function(d) { return d.status !== RH_STATUT_EFFACE; });
+      var tombesRh = docsBrutsRh.filter(function(d) { return d.status === RH_STATUT_EFFACE; });
+      // Une seule demande par piece, et aucune si une version plus recente est deja au coffre
+      var aRenouvelerRh = tombesRh.filter(function(t) { return !docsBrutsRh.some(function(r) { return rhPlusRecent(t, r); }); });
+      // Ajout : fichiers deja glisses, type impose (renouvellement)
+      var _uploadInit = useState(null); var uploadInit = _uploadInit[0]; var setUploadInit = _uploadInit[1];
+      var _survolDepot = useState(false); var survolDepot = _survolDepot[0]; var setSurvolDepot = _survolDepot[1];
+      var compteurDepotRef = React.useRef(0);
+      var _dateDoc = useState(null); var dateDoc = _dateDoc[0]; var setDateDoc = _dateDoc[1];
+      var _dateDocVal = useState(""); var dateDocVal = _dateDocVal[0]; var setDateDocVal = _dateDocVal[1];
       var _loading = useState(true); var loading = _loading[0]; var setLoading = _loading[1];
       var _search = useState(""); var search = _search[0]; var setSearch = _search[1];
       var _typeFilter = useState("all"); var typeFilter = _typeFilter[0]; var setTypeFilter = _typeFilter[1];
@@ -43066,7 +43162,64 @@
           setLoading(false);
         });
       }
-      useEffect(function() { fetchDocs(); }, []);
+      useEffect(function() {
+        fetchDocs();
+        // Pieces perimees : effacees a l'ouverture du coffre sans attendre le cron de minuit
+        if (!isRH || ctx.lectureSeule) return;
+        var annuleP = false;
+        purgerRhPerimes().then(function(nb) {
+          if (annuleP || nb <= 0) return;
+          fetchDocs();
+          if (ctx.showToast) ctx.showToast(nb + " piece" + (nb > 1 ? "s" : "") + " perimee" + (nb > 1 ? "s" : "") + " effacee" + (nb > 1 ? "s" : "") + " du coffre : nouveau document a demander (A renouveler)", "info");
+        });
+        return function() { annuleP = true; };
+      }, []);
+      // Un fichier lache A COTE d'une zone de depot ne doit pas ouvrir le fichier dans l'onglet
+      // (on quitterait l'app) : le navigateur l'ouvre par defaut
+      useEffect(function() {
+        function bloquer(e) {
+          if (!rhGlisseFichiers(e)) return;
+          e.preventDefault();
+          // Lache hors zone : le voile « Depose pour ajouter » ne doit pas rester affiche
+          if (e.type === "drop") { compteurDepotRef.current = 0; setSurvolDepot(false); }
+        }
+        window.addEventListener("dragover", bloquer);
+        window.addEventListener("drop", bloquer);
+        return function() { window.removeEventListener("dragover", bloquer); window.removeEventListener("drop", bloquer); };
+      }, []);
+      function ouvrirAjoutRh(init) { setUploadInit(init || null); setShowUploadModal(true); }
+      // Fichiers lache sur la fiche du salarie (ou sur une demande « A renouveler »)
+      function deposerSurFicheRh(e, typeImpose) {
+        if (!rhGlisseFichiers(e)) return;
+        e.preventDefault(); e.stopPropagation();
+        compteurDepotRef.current = 0; setSurvolDepot(false);
+        if (!isRH || !selectedPersonnel || ctx.lectureSeule) return;
+        var fl = rhFichiersAcceptes(e.dataTransfer.files);
+        if (!fl.length) { alert("Seuls les PDF et les photos sont acceptes."); return; }
+        ouvrirAjoutRh({ files: fl, type: typeImpose || null, lock: !!typeImpose });
+      }
+      // Nouveau document depose : il clot la demande « A renouveler » du meme type
+      function cloreRenouvellementsRh(ligne) {
+        if (!ligne) return Promise.resolve();
+        var ids = tombesRh.filter(function(d) { return d.personnel_code === ligne.personnel_code && d.type_document === ligne.type_document; }).map(function(d) { return d.id; });
+        if (!ids.length) return Promise.resolve();
+        return supabase.from("rh_documents").delete().in("id", ids).eq("status", RH_STATUT_EFFACE).then(function(r) {
+          if (r.error) console.warn("[coffre-rh] cloture renouvellement:", r.error.message);
+          else if (ctx.showToast) ctx.showToast("Demande de renouvellement close", "success");
+        });
+      }
+      function enregistrerDateDocRh() {
+        var d = dateDoc;
+        if (!d || !dateDocVal) return;
+        if (dateDocVal < localISODate() && !window.confirm("Cette date est deja passee : le fichier « " + (d.nom_fichier || "document") + " » sera efface DEFINITIVEMENT tout de suite, et le coffre demandera le nouveau document.\n\nContinuer ?")) return;
+        supabase.from("rh_documents").update({ date_expiration: dateDocVal }).eq("id", d.id).then(function(r) {
+          if (r.error) { alert("Erreur : " + r.error.message); return; }
+          setDateDoc(null);
+          fetchDocs();
+          // Date deja passee : la piece est effacee tout de suite (meme regle que le cron)
+          if (dateDocVal < localISODate()) purgerRhPerimes().then(function(nb) { if (nb > 0) fetchDocs(); });
+        });
+      }
 
       // ─ Docs du selectionne ─
       var selectedPersonnel = personnelList.find(function(p) { return p.code === selectedCode; });
@@ -43165,7 +43318,8 @@
           KpiTile({ icon: "folder", accent: "#a78bfa", label: "Documents stockes", value: totalDocs, hint: "sur " + personnelList.length + " employes" }),
           KpiTile({ icon: "clock", accent: "#fbbf24", label: "Expirent <30j", value: expiringSoon, hint: "permis / medecine / habilitations" }),
           KpiTile({ icon: "alert-triangle", accent: "#f43f5e", label: "Deja expires", value: expired, hint: "a renouveler en urgence" }),
-          KpiTile({ icon: "pen-tool", accent: "#06b6d4", label: "Signatures en attente", value: pendingSignatures, hint: "documents en cours de signature" })
+          KpiTile({ icon: "pen-tool", accent: "#06b6d4", label: "Signatures en attente", value: pendingSignatures, hint: "documents en cours de signature" }),
+          KpiTile({ icon: "file-x", accent: "#f43f5e", label: "A renouveler", value: aRenouvelerRh.length, hint: "pieces perimees effacees : nouveau document a deposer" })
         ) : null,
 
         // ── Recap "Reste a signer" : QUI doit signer QUOI, en un coup d'oeil.
@@ -43238,6 +43392,7 @@
               var pDocs = docs.filter(function(d) { return d.personnel_code === p.code; });
               var hasExpired = pDocs.some(function(d) { return !estVersionRemplacee(d) && docExpire(d); });
               var hasExpiringSoon = pDocs.some(function(d) { return !estVersionRemplacee(d) && docExpireBientot(d); });
+              var nbRenouv = aRenouvelerRh.filter(function(d) { return d.personnel_code === p.code; }).length;
               var initials = ((p.prenom || "?")[0] + (p.nom || "?")[0]).toUpperCase();
               return h("div", { key: p.code, onClick: function() { setSelectedCode(p.code); },
                 style: { padding: "10px 12px", borderRadius: 8, marginBottom: 6, display: "flex", alignItems: "center", gap: 10, cursor: "pointer",
@@ -43248,6 +43403,7 @@
                   h("div", { style: { fontSize: 13, fontWeight: 700, color: "#fafafa", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, ((p.prenom || "") + " " + (p.nom || "")).trim()),
                   h("div", { style: { fontSize: 11, color: "#94a3b8" } }, (p.role || "?") + " · " + (p.code || "?"))
                 ),
+                nbRenouv > 0 ? h("span", { title: nbRenouv + " document(s) perime(s) a renouveler", style: { fontSize: 9.5, fontWeight: 800, padding: "1px 7px", borderRadius: 999, background: "rgba(244,63,94,0.85)", color: "#fff", whiteSpace: "nowrap" } }, nbRenouv + " a renouveler") :
                 h("span", { style: { fontSize: 9.5, fontWeight: 700, padding: "1px 6px", borderRadius: 999,
                   background: hasExpired ? "rgba(244,63,94,0.18)" : hasExpiringSoon ? "rgba(251,191,36,0.18)" : "rgba(34,197,94,0.18)",
                   color: hasExpired ? "#fda4af" : hasExpiringSoon ? "#fde68a" : "#86efac"
@@ -43256,8 +43412,19 @@
             })
           ) : null,
 
-          // Détail employé
-          h("div", { style: Object.assign({}, sectionStyle, { padding: 18 }) },
+          // Détail employé (RH : on y lache des fichiers -> fenetre d'ajout pre-remplie)
+          h("div", {
+            style: Object.assign({}, sectionStyle, { padding: 18, position: "relative" }),
+            onDragEnter: isRH && selectedPersonnel && !ctx.lectureSeule ? function(e) { if (!rhGlisseFichiers(e)) return; compteurDepotRef.current++; setSurvolDepot(true); } : null,
+            onDragOver: isRH && selectedPersonnel && !ctx.lectureSeule ? function(e) { if (!rhGlisseFichiers(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } : null,
+            onDragLeave: isRH && selectedPersonnel && !ctx.lectureSeule ? function(e) { if (!rhGlisseFichiers(e)) return; compteurDepotRef.current = Math.max(0, compteurDepotRef.current - 1); if (!compteurDepotRef.current) setSurvolDepot(false); } : null,
+            onDrop: isRH && selectedPersonnel && !ctx.lectureSeule ? function(e) { deposerSurFicheRh(e, null); } : null
+          },
+            survolDepot && selectedPersonnel ? h("div", { style: { position: "absolute", inset: 0, zIndex: 5, borderRadius: 14, background: "rgba(79,70,229,0.22)", border: "3px dashed #818cf8", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 8, pointerEvents: "none" } },
+              h(Icon, { name: "upload", size: 30, color: "#c7d2fe" }),
+              h("div", { style: { fontSize: 18, fontWeight: 800, color: "#e0e7ff" } }, "Depose pour ajouter au coffre de " + ((selectedPersonnel.prenom || "") + " " + (selectedPersonnel.nom || "")).trim()),
+              h("div", { style: { fontSize: 12, color: "#c7d2fe" } }, "PDF ou photos - plusieurs photos sont reunies en 1 PDF")
+            ) : null,
             !selectedPersonnel ? h("div", { style: { padding: 40, textAlign: "center", color: "#71717a" } }, "Selectionne un employe pour voir ses documents.") :
             h(React.Fragment, null,
               h("div", { style: { display: "flex", alignItems: "center", gap: 14, marginBottom: 18, paddingBottom: 14, borderBottom: "1px solid rgba(255,255,255,0.06)" } },
@@ -43270,8 +43437,44 @@
                     h("span", { style: { color: "#86efac" } }, docsForSelected.length + " document" + (docsForSelected.length > 1 ? "s" : ""))
                   )
                 ),
-                isRH ? h("button", { onClick: function() { setShowUploadModal(true); }, style: { marginLeft: "auto", padding: "10px 16px", borderRadius: 8, background: "linear-gradient(135deg, #6366f1, #8b5cf6)", color: "white", border: "none", fontWeight: 700, fontSize: 13, cursor: "pointer", fontFamily: "inherit", display: "flex", alignItems: "center", gap: 6 } }, "+ Ajouter un document") : null
+                isRH ? h("div", { style: { marginLeft: "auto", textAlign: "right" } },
+                  h("button", { onClick: function() { ouvrirAjoutRh(null); }, style: { padding: "10px 16px", borderRadius: 8, background: "linear-gradient(135deg, #6366f1, #8b5cf6)", color: "white", border: "none", fontWeight: 700, fontSize: 13, cursor: "pointer", fontFamily: "inherit", display: "inline-flex", alignItems: "center", gap: 6 } }, "+ Ajouter un document"),
+                  ctx.lectureSeule ? null : h("div", { style: { fontSize: 11, color: "#94a3b8", marginTop: 5 } }, "ou glisse les fichiers sur cette fiche")
+                ) : null
               ),
+
+              // ── A RENOUVELER : pieces perimees dont le fichier a ete efface ──
+              (function() {
+                var renSel = aRenouvelerRh.filter(function(d) { return d.personnel_code === selectedCode; });
+                if (!renSel.length) return null;
+                var frJ = function(s) { var p = String(s || "").substring(0, 10).split("-"); return p.length === 3 ? p[2] + "/" + p[1] + "/" + p[0] : "?"; };
+                return h("div", { style: { border: "1px solid rgba(244,63,94,0.45)", background: "linear-gradient(135deg, rgba(244,63,94,0.12), rgba(36,40,60,0.6))", borderRadius: 12, padding: "12px 14px", marginBottom: 16 } },
+                  h("div", { style: { fontSize: 13, fontWeight: 800, color: "#fda4af", display: "flex", alignItems: "center", gap: 8 } },
+                    h(Icon, { name: "alert-triangle", size: 15, color: "#fda4af" }),
+                    "A renouveler : " + renSel.length + " document" + (renSel.length > 1 ? "s perimes, effaces" : " perime, efface") + " du coffre"),
+                  renSel.map(function(d) {
+                    var effaceLe = (String(d.notes || "").match(/Fichier efface le (\d{2}\/\d{2}\/\d{4})/) || [])[1];
+                    return h("div", { key: "ren-" + d.id, style: { display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", padding: 10, borderRadius: 10, background: "rgba(0,0,0,0.18)", marginTop: 8 } },
+                      h("div", { style: { flex: "1 1 240px", minWidth: 0 } },
+                        h("div", { style: { fontWeight: 800, fontSize: 13, color: "#fafafa" } }, getRhDocTypeInfo(d.type_document).label),
+                        h("div", { style: { fontSize: 11.5, color: "#cbd5e1", marginTop: 2, lineHeight: 1.5 } },
+                          "Expire le " + frJ(d.date_expiration) + (effaceLe ? " - fichier efface le " + effaceLe : " - fichier efface") + " (document perime : on ne le garde pas).",
+                          h("br"), "Demande au salarie le nouveau document et depose-le ici.")
+                      ),
+                      isRH && !ctx.lectureSeule ? h("div", {
+                        onClick: function() { ouvrirAjoutRh({ files: [], type: d.type_document, lock: true }); },
+                        // Le voile « Depose pour ajouter » de la fiche s'efface au-dessus de cette zone
+                        onDragOver: function(e) { if (rhGlisseFichiers(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; if (survolDepot) setSurvolDepot(false); } },
+                        onDrop: function(e) { deposerSurFicheRh(e, d.type_document); },
+                        style: { flex: "0 0 230px", border: "2px dashed rgba(244,63,94,0.55)", borderRadius: 10, padding: 12, textAlign: "center", fontSize: 12, color: "#fecdd3", cursor: "pointer" }
+                      },
+                        h(Icon, { name: "upload", size: 14, color: "#fecdd3" }), " ", h("b", null, "Deposer le nouveau"),
+                        h("div", { style: { fontSize: 11, color: "#fda4af", marginTop: 2 } }, "glisse le fichier ici ou clique")
+                      ) : null
+                    );
+                  })
+                );
+              })(),
 
               // Filtres types
               h("div", { style: { display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" } },
@@ -43324,7 +43527,8 @@
                     h("div", { style: { display: "flex", gap: 10, alignItems: "flex-start", marginBottom: 8 } },
                       h("div", { style: { width: 36, height: 36, borderRadius: 8, background: info.accent + "30", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, fontSize: 18 } }, info.lucide ? h(Icon, { name: info.lucide, size: 18, color: info.accent }) : info.icon),
                       h("div", { style: { flex: 1, minWidth: 0, paddingRight: isRH ? 24 : 0 } },
-                        h("div", { style: { fontSize: 10, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: 0.4, fontWeight: 600 } }, info.label),
+                        h("div", { style: { fontSize: 10, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: 0.4, fontWeight: 600 } }, info.label,
+                          rhTypeEffaceSiPerime(d.type_document) ? h("span", { title: "Fichier efface automatiquement le lendemain de sa date d'expiration", style: { marginLeft: 6, fontSize: 9.5, fontWeight: 800, color: "#fda4af", background: "rgba(244,63,94,0.12)", border: "1px solid rgba(244,63,94,0.3)", padding: "0 6px", borderRadius: 999, textTransform: "none", letterSpacing: 0 } }, "efface si perime") : null),
                         h("div", { style: { fontSize: 13, fontWeight: 700, color: "#fafafa", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, d.nom_fichier)
                       )
                     ),
@@ -43332,6 +43536,15 @@
                       h("span", null, d.date_emission ? new Date(d.date_emission).toLocaleDateString("fr-FR") : "?"),
                       d.date_expiration ? h("span", { style: { color: expColor } }, (remplace ? "Remplace - exp " : "Exp ") + new Date(d.date_expiration).toLocaleDateString("fr-FR")) : h("span", null, "Sans expiration")
                     ),
+                    // Pieces effacees si perimees : date manquante (rien ne s'efface) / echeance de l'effacement
+                    rhTypeEffaceSiPerime(d.type_document) && !d.date_expiration ? h("div", { style: { marginTop: 8, padding: "5px 8px", borderRadius: 5, background: "rgba(251,191,36,0.15)", border: "1px solid rgba(251,191,36,0.35)", color: "#fde68a", fontSize: 11, fontWeight: 700, textAlign: "center" } },
+                      "Date d'expiration manquante",
+                      isRH && !ctx.lectureSeule ? h("span", null, " : ", h("a", { href: "#", onClick: function(e) { e.preventDefault(); e.stopPropagation(); setDateDocVal(""); setDateDoc(d); }, style: { color: "#fde68a", textDecoration: "underline" } }, "la renseigner")) : null,
+                      " (sinon pas d'effacement auto)")
+                    : rhTypeEffaceSiPerime(d.type_document) && !remplace && !expired ? h("div", { style: { marginTop: 8, padding: "5px 8px", borderRadius: 5, fontSize: 11, fontWeight: 700, textAlign: "center",
+                        background: jourExpRh(d) === todayIsoRh ? "rgba(244,63,94,0.15)" : "rgba(255,255,255,0.05)", color: jourExpRh(d) === todayIsoRh ? "#fda4af" : "#a1a1aa" } },
+                      jourExpRh(d) === todayIsoRh ? "Dernier jour de validite : sera efface demain" : "Sera efface automatiquement apres le " + jourExpRh(d).split("-").reverse().join("/"))
+                    : null,
                     d.status === "pending_signature" ? h("div", { style: { marginTop: 8, padding: "5px 8px", borderRadius: 5, background: "rgba(251,191,36,0.18)", color: "#fde68a", fontSize: 11, fontWeight: 700, textAlign: "center" } },
                       canSignThis ? "✍️ Cliquer pour signer" : "✍️ En attente de signature"
                     ) : null,
@@ -43361,9 +43574,28 @@
           }).map(function(p) {
             return { code: p.code, nom: ((p.prenom || "") + " " + (p.nom || "")).trim() };
           }),
-          onClose: function() { setShowUploadModal(false); },
-          onUploaded: function() { setShowUploadModal(false); fetchDocs(); }
+          initialFiles: uploadInit && uploadInit.files ? uploadInit.files : null,
+          initialType: uploadInit && uploadInit.type ? uploadInit.type : null,
+          lockType: !!(uploadInit && uploadInit.lock),
+          onClose: function() { setShowUploadModal(false); setUploadInit(null); },
+          onUploaded: function(ligne) {
+            setShowUploadModal(false); setUploadInit(null);
+            cloreRenouvellementsRh(ligne).then(function() { fetchDocs(); });
+          }
         }) : null,
+        // Date d'expiration d'une piece deposee sans date (sinon jamais effacee)
+        dateDoc ? h(Modal, { title: "Date d'expiration - " + getRhDocTypeInfo(dateDoc.type_document).label, onClose: function() { setDateDoc(null); }, size: 460 },
+          h("div", { style: { display: "flex", flexDirection: "column", gap: 12 } },
+            h("div", { style: { fontSize: 12.5, color: "#cbd5e1" } }, dateDoc.nom_fichier || "document"),
+            h(FormField, { label: "Dernier jour de validite" },
+              h("input", { type: "date", value: dateDocVal, onChange: function(e) { setDateDocVal(e.target.value); }, style: inputStyle })),
+            h("div", { style: { fontSize: 11.5, lineHeight: 1.5, padding: "8px 10px", borderRadius: 8, background: "rgba(244,63,94,0.08)", border: "1px solid rgba(244,63,94,0.30)", color: "#fecdd3" } },
+              "Le fichier sera efface definitivement le lendemain de cette date (tout de suite si elle est deja passee), et le coffre demandera le nouveau document."),
+            h("div", { style: { display: "flex", justifyContent: "flex-end", gap: 10 } },
+              h(Button, { variant: "secondary", onClick: function() { setDateDoc(null); } }, "Annuler"),
+              h(Button, { onClick: enregistrerDateDocRh, disabled: !dateDocVal }, "Enregistrer"))
+          )
+        ) : null,
         signDoc ? h(RhDocSignModal, {
           document: signDoc,
           signerEmail: userEmail,
