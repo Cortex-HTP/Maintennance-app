@@ -2572,6 +2572,7 @@
       var ts = aggregerRelevesPourPaies(deps.relevesHeures || [], deps.rapportsForage || [], debutISO, finISO, finsEmploiParPid);
       // Conges approuves : source de verite = demandes (certains ne sont pas reportes en affectations)
       var cgIdx = buildCongesParEmploye(deps.demandesConge || [], personnel);
+      var ssIdx = couvertureSansSolde(deps.demandesConge || [], personnel);
       // Dates feriees de la fenetre (affectations typeJour=ferie, communes a l'entreprise) :
       // exclues des jours payes auto, car les feries sont payes a part (ligne dediee du bulletin)
       var feriesSetP = {}, feriesTous = {}; // feriesTous : tout le planning (semaines de conge a cheval sur 2 mois)
@@ -2614,7 +2615,8 @@
         // Conge SANS SOLDE : la synchro des demandes le peint "conge" comme un conge paye -> le
         // type de la demande approuvee le separe (retenue, jamais de conge paye).
         var cgTypes = cgIdx[emp.id] || {};
-        function estSansSolde(dX) { var iX = cgTypes[dX]; return !!(iX && iX.statut === "approuvee" && /sans/i.test(String(iX.type || ""))); }
+        var ssCouvreEmp = ssIdx[emp.id] || {}; // jours couverts par un conge sans solde approuve (samedis compris)
+        function estSansSolde(dX) { if (ssCouvreEmp[dX]) return true; var iX = cgTypes[dX]; return !!(iX && iX.statut === "approuvee" && /sans/i.test(String(iX.type || ""))); }
         var congeTous = {}, autreTous = {}, sansSoldeMois = {};
         affectations.forEach(function(a) {
           if (a.personnelId !== emp.id || !a.dateAffectation) return;
@@ -2625,31 +2627,16 @@
             else congeTous[dA] = true;
           } else if (tA !== "ferie") autreTous[dA] = true; // travail, maladie, chomage... : la semaine n'est pas un conge complet
         });
-        var cpOuvrables = {};
-        function compterCp(dJ) {
-          if (dJ < debutISO || dJ > finISO || feriesTous[dJ] || !dansFenetreEmploi(emp, dJ)) return;
-          if (new Date(dJ + "T00:00:00").getDay() === 0) return; // le dimanche n'est jamais un jour ouvrable
-          cpOuvrables[dJ] = true;
-        }
-        Object.keys(congeTous).forEach(function(dC) {
-          // Un conge peint a plus d'une semaine du mois ne peut rien y ajouter
-          var dCo = new Date(dC + "T00:00:00");
-          var dLim = new Date(debutISO + "T00:00:00"); dLim.setDate(dLim.getDate() - 7);
-          if (dCo.getTime() < dLim.getTime() || dC > finISO) return;
-          compterCp(dC);
-          // Jusqu'a la veille de la reprise : les jours qui suivent sans travail prevu (vendredi,
-          // samedi, dimanche de la semaine de 4 jours) appartiennent a l'absence. Arret au premier
-          // jour de travail normal (lundi -> jeudi : reprise, ou conge suivant compte pour lui-meme)
-          // ou a tout jour d'activite au planning (vendredi travaille, maladie...).
-          var dW = new Date(dCo.getTime());
-          for (var iW = 0; iW < 3; iW++) {
-            dW.setDate(dW.getDate() + 1);
-            var dowW = dW.getDay(), dsW = localISODate(dW);
-            if (dowW >= 1 && dowW <= 4) break;
-            if (autreTous[dsW]) break;
-            compterCp(dsW);
-          }
+        // Conge SANS SOLDE : tous les jours OUVRABLES couverts par la demande (vendredi et samedi
+        // compris, comme un conge paye : 2026-12-16), sauf jour d'activite au planning
+        Object.keys(ssCouvreEmp).forEach(function(dS) {
+          if (dS < debutISO || dS > finISO || autreTous[dS] || feriesTous[dS] || !dansFenetreEmploi(emp, dS)) return;
+          if (new Date(dS + "T00:00:00").getDay() === 0) return;
+          sansSoldeMois[dS] = true;
         });
+        // Regle UNIQUE de decompte (joursCpOuvrables, partagee avec le controle du solde au
+        // planning et a l'approbation des demandes)
+        var cpOuvrables = joursCpOuvrables(congeTous, autreTous, feriesTous, debutISO, finISO, function(dF) { return dansFenetreEmploi(emp, dF); }, ssCouvreEmp);
         compte.conge = Object.keys(cpOuvrables).length;
         // Maladie : les demandes approuvees non reportees au planning comptent toujours (la
         // conversion calendaire plus bas s'appuie aussi sur elles). Conges approuves en demande
@@ -18379,6 +18366,252 @@
       return String(info.type || "").toLowerCase().indexOf("maladie") >= 0 ? "maladie" : "conge";
     }
 
+    // ── CONGES PAYES : REGLE UNIQUE DE DECOMPTE (paie + controle du solde) ─────────
+    // Jours OUVRABLES (lundi -> samedi), du premier jour d'absence a la VEILLE de la reprise.
+    // Semaine de 4 jours : les vendredi et samedi NON travailles qui suivent un jour de conge
+    // comptent (jeudi pris, reprise lundi = 3 j ; semaine lundi -> jeudi = 6 j ; NEPAMOINDOU
+    // 09->15/11 : 6 j). Dimanche et feries jamais (regle stricte du gerant, 2026-12-03).
+    // Un jour couvert par un conge SANS SOLDE approuve n'est jamais un conge paye, et la suite
+    // d'un conge s'y arrete (jeudi paye puis sans solde : vendredi et samedi sont sans solde,
+    // comptes une seule fois).
+    // congeTous : jours peints "conge" ; autreTous : jours d'activite au planning (travail,
+    // maladie...) ; dansFenetre(d) : facultatif (fenetre d'emploi) ; ssCouvre : facultatif.
+    // Retourne { "AAAA-MM-JJ": true } des jours comptes dans [debutISO, finISO].
+    function joursCpOuvrables(congeTous, autreTous, feriesTous, debutISO, finISO, dansFenetre, ssCouvre) {
+      var out = {};
+      var ssC = ssCouvre || {};
+      function compter(dJ) {
+        if (dJ < debutISO || dJ > finISO || feriesTous[dJ] || ssC[dJ]) return;
+        if (dansFenetre && !dansFenetre(dJ)) return;
+        if (new Date(dJ + "T00:00:00").getDay() === 0) return; // le dimanche n'est jamais un jour ouvrable
+        out[dJ] = true;
+      }
+      var dLim = new Date(debutISO + "T00:00:00"); dLim.setDate(dLim.getDate() - 7);
+      Object.keys(congeTous).forEach(function(dC) {
+        // Un conge peint a plus d'une semaine de la periode ne peut rien y ajouter
+        var dCo = new Date(dC + "T00:00:00");
+        if (dCo.getTime() < dLim.getTime() || dC > finISO) return;
+        compter(dC);
+        // Jusqu'a la veille de la reprise : les jours qui suivent sans travail prevu (vendredi,
+        // samedi, dimanche de la semaine de 4 jours) appartiennent a l'absence. Arret au premier
+        // jour de travail normal (lundi -> jeudi : reprise, ou conge suivant compte pour lui-meme),
+        // a tout jour d'activite au planning (vendredi travaille, maladie...) ou de sans solde.
+        var dW = new Date(dCo.getTime());
+        for (var iW = 0; iW < 3; iW++) {
+          dW.setDate(dW.getDate() + 1);
+          var dowW = dW.getDay(), dsW = localISODate(dW);
+          if (dowW >= 1 && dowW <= 4) break;
+          if (autreTous[dsW] || ssC[dsW]) break;
+          compter(dsW);
+        }
+      });
+      return out;
+    }
+    // CONGE SANS SOLDE approuve : jours couverts = toute la periode, du premier jour d'absence a la
+    // veille de la reprise (vendredis et samedis compris). { personnel_id: { "AAAA-MM-JJ": true } }
+    function couvertureSansSolde(demandes, personnel) {
+      var out = {}, pidByHash = {};
+      (personnel || []).forEach(function(p) {
+        if (!p || p.id == null) return;
+        if (p.code) pidByHash[String(hashCodePersonnel(p.code))] = p.id;
+        pidByHash[String(p.id)] = p.id;
+      });
+      (demandes || []).forEach(function(cg) {
+        if (!cg || cg.statut !== "approuvee" || !/sans/i.test(String(cg.type_conge || ""))) return;
+        var pid = pidByHash[String(cg.demandeur_id)];
+        var deb = String(cg.date_debut || "").substring(0, 10);
+        var rep = String(cg.date_reprise || "").substring(0, 10);
+        if (pid == null || !/^\d{4}-\d{2}-\d{2}$/.test(deb)) return;
+        if (!out[pid]) out[pid] = {};
+        var dS = new Date(deb + "T00:00:00"), gS = 0;
+        if (/^\d{4}-\d{2}-\d{2}$/.test(rep) && rep > deb) {
+          while (gS++ < 400) { var dsS = localISODate(dS); if (dsS >= rep) break; out[pid][dsS] = true; dS.setDate(dS.getDate() + 1); }
+        } else {
+          // Sans date de reprise : jours lundi -> jeudi selon nombre_jours (comme buildCongesParEmploye)
+          var restS = parseInt(cg.nombre_jours) || 1;
+          while (restS > 0 && gS++ < 120) { var wS = dS.getDay(); if (wS >= 1 && wS <= 4) { out[pid][localISODate(dS)] = true; restS--; } dS.setDate(dS.getDate() + 1); }
+        }
+      });
+      return out;
+    }
+
+    // ── SOLDE DE CONGES PAYES : blocage au planning et a l'approbation (2026-12-16) ──
+    // Cortex-Paies publie parametres "paies_soldes_cp" = { genere, salaries: { <code fiche> :
+    // { solde, arreteAu } } } : solde des mois VALIDES, arreteAu = dernier mois valide "AAAA-MM".
+    function lireSoldesCp() {
+      return supabase.from("parametres").select("valeur").eq("categorie", "paies_soldes_cp").order("id").limit(1).then(function(res) {
+        if (res.error || !res.data || !res.data.length) return null;
+        var v = res.data[0].valeur;
+        try { if (typeof v === "string") v = JSON.parse(v); } catch (e) { return null; }
+        return v && v.salaries ? v : null;
+      }, function() { return null; });
+    }
+    // Premier jour PAS encore passe en paie : le paquet compte les conges sur le mois CIVIL, donc
+    // le 1er du mois qui suit le dernier mois valide ("2026-11" -> "2026-12-01").
+    function debutApresArreteCp(arreteAu) {
+      var a = String(arreteAu || "");
+      if (!/^\d{4}-\d{2}$/.test(a)) return "2000-01-01";
+      return localISODate(new Date(parseInt(a.substring(0, 4), 10), parseInt(a.substring(5, 7), 10), 1));
+    }
+    // Disponible = solde publie - conges payes deja poses APRES le mois arrete (planning + demandes
+    // approuvees) - jours qu'on pose. Les 2,5 j du mois en cours ne sont PAS ajoutes (prudent).
+    // aPoser : jours qu'on s'apprete a peindre / approuver -> nouveaux = jours de conge paye qu'ils
+    // AJOUTENT (vendredi / samedi de suite compris, marques dans suite). Retourne null si
+    // Cortex-Paies n'a rien publie pour ce salarie (solde inconnu : on previent, on ne bloque pas).
+    function soldeCpDisponible(emp, soldesCp, affectations, demandes, personnel, aPoser) {
+      var sal = (soldesCp && soldesCp.salaries && emp && emp.code) ? soldesCp.salaries[String(emp.code)] : null;
+      var solde = sal ? parseFloat(sal.solde) : NaN;
+      if (!sal || isNaN(solde)) return null;
+      var arr = /^\d{4}-\d{2}$/.test(String(sal.arreteAu || "")) ? String(sal.arreteAu) : "";
+      var depuis = debutApresArreteCp(arr), finS = "9999-12-31";
+      var feries = {}, conge = {}, autre = {};
+      (affectations || []).forEach(function(a) {
+        if (!a || !a.dateAffectation) return;
+        var dA = String(a.dateAffectation).substring(0, 10), tA = a.typeJour || "travail";
+        if (tA === "ferie") { feries[dA] = true; return; }
+        if (String(a.personnelId) !== String(emp.id)) return;
+        if (tA === "conge") conge[dA] = true; else autre[dA] = true;
+      });
+      // Demandes approuvees (report au planning pas encore fait) : conges payes aussi
+      var cgE = buildCongesParEmploye(demandes || [], personnel || [])[emp.id] || {};
+      Object.keys(cgE).forEach(function(dD) {
+        var iD = cgE[dD];
+        var tD = String((iD && iD.type) || "").toLowerCase();
+        if (!iD || iD.statut !== "approuvee" || tD.indexOf("maladie") >= 0 || tD.indexOf("sans") >= 0) return;
+        conge[dD] = true; delete autre[dD];
+      });
+      var ssE = couvertureSansSolde(demandes || [], personnel || [])[emp.id] || {};
+      var avant = joursCpOuvrables(conge, autre, feries, depuis, finS, null, ssE);
+      var nAvant = Object.keys(avant).length;
+      var res = { solde: solde, arreteAu: arr, depuis: depuis, poses: nAvant, dispo: Math.round((solde - nAvant) * 100) / 100, nouveaux: [], suite: {}, feries: feries };
+      if (aPoser && aPoser.length) {
+        var c2 = Object.assign({}, conge), a2 = Object.assign({}, autre), setP = {};
+        aPoser.forEach(function(dP) { c2[dP] = true; delete a2[dP]; setP[dP] = true; });
+        var apres = joursCpOuvrables(c2, a2, feries, depuis, finS, null, ssE);
+        res.nouveaux = Object.keys(apres).filter(function(dN) { return !avant[dN]; }).sort();
+        res.nouveaux.forEach(function(dN) { if (!setP[dN]) res.suite[dN] = true; });
+      }
+      return res;
+    }
+    // Partage : les PREMIERS jours en conge paye tant que le disponible le permet (jours entiers),
+    // le reste en conge sans solde (7 j demandes pour 4,5 j de solde : 4 j payes + 3 j sans solde).
+    function partageSoldeCp(calc) {
+      var nCp = Math.max(0, Math.min(calc.nouveaux.length, Math.floor(calc.dispo + 0.001)));
+      return { cp: calc.nouveaux.slice(0, nCp), ss: calc.nouveaux.slice(nCp) };
+    }
+    // Jours passes en SANS SOLDE -> periodes { debut, reprise, nb } (une demande par periode) : un
+    // dimanche ou un ferie ne coupe pas une periode ; reprise = lendemain du dernier jour
+    // (dimanches et feries sautes).
+    function periodesSansSolde(jours, feries) {
+      var per = [];
+      (jours || []).slice().sort().forEach(function(dJ) {
+        var der = per.length ? per[per.length - 1] : null;
+        if (der) {
+          var xP = new Date(der.fin + "T00:00:00"), colle = true, gP = 0;
+          while (gP++ < 10) {
+            xP.setDate(xP.getDate() + 1);
+            var dsP = localISODate(xP);
+            if (dsP >= dJ) break;
+            if (xP.getDay() !== 0 && !feries[dsP]) { colle = false; break; }
+          }
+          if (colle) { der.fin = dJ; der.nb++; return; }
+        }
+        per.push({ debut: dJ, fin: dJ, nb: 1 });
+      });
+      per.forEach(function(p) {
+        var rP = new Date(p.fin + "T00:00:00"), gR = 0;
+        do { rP.setDate(rP.getDate() + 1); gR++; } while (gR < 10 && (rP.getDay() === 0 || feries[localISODate(rP)]));
+        p.reprise = localISODate(rP);
+      });
+      return per;
+    }
+    // Lignes demandes_conge "sans_solde" APPROUVEES pour ces periodes (modele : demande d'origine
+    // eventuelle, dont on reprend lieu / classification / auteur).
+    function lignesDemandesSansSolde(emp, periodes, motif, modele) {
+      var dem = emp.code ? hashCodePersonnel(emp.code) : emp.id;
+      var maintenant = new Date().toISOString();
+      return (periodes || []).map(function(p) {
+        var nbCal = Math.round((new Date(p.reprise + "T00:00:00").getTime() - new Date(p.debut + "T00:00:00").getTime()) / 86400000);
+        return {
+          demandeur_id: modele ? modele.demandeur_id : dem,
+          envoye_par_id: modele && modele.envoye_par_id != null ? modele.envoye_par_id : dem,
+          date_demande: modele && modele.date_demande ? modele.date_demande : localISODate(),
+          lieu: modele && modele.lieu != null ? modele.lieu : "",
+          classification: modele && modele.classification != null ? modele.classification : (emp.role || ""),
+          type_conge: "sans_solde", nombre_jours: nbCal, date_debut: p.debut, date_reprise: p.reprise,
+          raison: motif, statut: "approuvee", valide_at: maintenant
+        };
+      });
+    }
+    // Contexte du controle pour UN salarie, lu en base (ecrans qui n'ont pas tout le planning
+    // charge) : soldes publies, ses affectations + les feries depuis le mois arrete, ses demandes
+    // approuvees.
+    function chargerContexteSoldeCp(emp) {
+      return lireSoldesCp().then(function(soldes) {
+        var sal = soldes && emp && emp.code ? soldes.salaries[String(emp.code)] : null;
+        if (!sal) return { soldes: soldes, affectations: [], demandes: [] };
+        var depuis = debutApresArreteCp(sal.arreteAu);
+        var ids = [emp.code ? hashCodePersonnel(emp.code) : null];
+        if (/^\d+$/.test(String(emp.id))) ids.push(parseInt(emp.id, 10));
+        ids = ids.filter(function(x) { return x != null; });
+        return Promise.all([
+          fetchAllRows(function() { return supabase.from("affectations").select("*").eq("personnel_id", emp.id).gte("date_affectation", depuis).order("id"); }),
+          fetchAllRows(function() { return supabase.from("affectations").select("*").eq("type_jour", "ferie").gte("date_affectation", depuis).order("id"); }),
+          fetchAllRows(function() { return supabase.from("demandes_conge").select("id,demandeur_id,type_conge,nombre_jours,date_debut,date_reprise,statut").in("demandeur_id", ids).eq("statut", "approuvee").order("id"); })
+        ]).then(function(r) {
+          if (r[0].error || r[1].error || r[2].error) throw new Error((r[0].error || r[1].error || r[2].error).message);
+          return { soldes: soldes, affectations: (r[0].data || []).concat(r[1].data || []).map(affectationFromDb), demandes: r[2].data || [] };
+        });
+      });
+    }
+    // Fenetre « solde de conges insuffisant » (Planning Employes : origine "planning" ; approbation
+    // d'une demande : origine "demande"). props : nom, calc, origine, enCours, onConfirmer, onAnnuler.
+    function SoldeCpInsuffisantModal(props) {
+      var calc = props.calc, pt = partageSoldeCp(calc), plan = props.origine === "planning";
+      var nbJ = function(n) { return String(Math.round(n * 10) / 10).replace(".", ",") + " j"; };
+      var frJ = function(ds) { return ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."][new Date(ds + "T00:00:00").getDay()] + " " + ds.substring(8, 10) + "/" + ds.substring(5, 7); };
+      var frC = function(ds) { return ds.substring(8, 10) + "/" + ds.substring(5, 7); };
+      var moisArr = calc.arreteAu ? new Date(calc.arreteAu + "-01T00:00:00").toLocaleDateString("fr-FR", { month: "long", year: "numeric" }) : "";
+      var dispo = Math.max(0, calc.dispo);
+      var tdS = { padding: "5px 6px", borderBottom: "1px solid rgba(255,255,255,0.06)", fontSize: 12.5, color: "#d4d4d8" };
+      var ligne = function(lib, val, fort) {
+        return h("tr", null, h("td", { style: Object.assign({}, tdS, fort ? { color: "#fde68a", borderTop: "1px solid rgba(255,255,255,0.2)" } : {}) }, lib),
+          h("td", { style: Object.assign({}, tdS, { textAlign: "right", fontWeight: 800, whiteSpace: "nowrap" }, fort ? { color: "#fde68a", borderTop: "1px solid rgba(255,255,255,0.2)" } : {}) }, val));
+      };
+      return h(Modal, { title: "Solde de conges insuffisant - " + props.nom, onClose: props.enCours ? function() {} : props.onAnnuler, size: 620 },
+        h("div", { style: { display: "grid", gap: 12 } },
+          h("div", { style: { padding: "11px 14px", borderRadius: 10, background: "rgba(244,63,94,0.09)", border: "1px solid rgba(244,63,94,0.4)", fontSize: 13, lineHeight: 1.55, color: "#e4e4e7" } },
+            h("b", { style: { color: "#fda4af" } }, props.nom + " n'a pas assez de conges payes"), " : ",
+            (plan ? "ce que tu viens de peindre compte " : "sa demande compte "), h("b", null, nbJ(calc.nouveaux.length)), ", il n'en a que ", h("b", null, nbJ(dispo)), "."),
+          h("table", { style: { width: "100%", borderCollapse: "collapse" } }, h("tbody", null,
+            ligne("Solde publie par Cortex-Paies" + (moisArr ? " (paie validee de " + moisArr + ")" : ""), nbJ(calc.solde)),
+            ligne("Conges deja poses depuis le " + frC(calc.depuis) + " (pas encore passes en paie)", "- " + nbJ(calc.poses)),
+            ligne("Disponible", nbJ(dispo), true),
+            ligne((plan ? "Ce que tu poses" : "Cette demande") + " (lundi -> samedi, dimanches et feries exclus)", nbJ(calc.nouveaux.length)))),
+          h("div", null,
+            h("div", { style: { fontSize: 11.5, color: "#a1a1aa", marginBottom: 5 } }, "Jours comptes, dans l'ordre :"),
+            h("div", { style: { display: "flex", flexWrap: "wrap", gap: 4 } }, calc.nouveaux.map(function(dN) {
+              var estSS = pt.ss.indexOf(dN) >= 0;
+              return h("span", { key: dN, title: calc.suite[dN] ? "Compte avec le conge (pas de travail prevu ce jour)" : "", style: { fontSize: 11, fontWeight: 700, padding: "3px 7px", borderRadius: 6,
+                background: estSS ? "rgba(124,58,237,0.22)" : "rgba(6,182,212,0.2)", color: estSS ? "#c4b5fd" : "#67e8f9", border: "1px solid " + (estSS ? "rgba(124,58,237,0.5)" : "rgba(6,182,212,0.45)") } },
+                frJ(dN) + (calc.suite[dN] ? "*" : ""));
+            })),
+            h("div", { style: { fontSize: 11, color: "#a1a1aa", marginTop: 5 } }, "* vendredi / samedi sans travail qui suivent un conge : comptes comme sur la fiche de paie.")),
+          h("div", { style: { padding: "11px 14px", borderRadius: 10, background: "rgba(124,58,237,0.09)", border: "1px solid rgba(124,58,237,0.4)", fontSize: 13, lineHeight: 1.55, color: "#e4e4e7" } },
+            h("b", { style: { color: "#c4b5fd" } }, "Proposition : "),
+            pt.cp.length ? h("b", null, nbJ(pt.cp.length) + " en conge paye") : "aucun jour en conge paye",
+            pt.cp.length ? " (" + frC(pt.cp[0]) + " -> " + frC(pt.cp[pt.cp.length - 1]) + ")" : "",
+            " + ", h("b", null, nbJ(pt.ss.length) + " en conge sans solde"),
+            " (" + frC(pt.ss[0]) + " -> " + frC(pt.ss[pt.ss.length - 1]) + ", non payes, retenus sur sa paie).",
+            h("div", { style: { fontSize: 11.5, color: "#a1a1aa", marginTop: 4 } }, plan
+              ? "Une demande « Conges sans solde » approuvee est creee pour ces jours : la paie la lit deja."
+              : (pt.cp.length ? "La demande est coupee en deux : conges payes + conges sans solde, toutes deux approuvees. Le salarie voit les deux dans son APP Employes." : "La demande est approuvee en conges sans solde."))),
+          h("div", { style: { display: "flex", gap: 10, justifyContent: "flex-end", flexWrap: "wrap" } },
+            h(Button, { variant: "secondary", disabled: !!props.enCours, onClick: props.onAnnuler }, plan ? "Annuler (rien n'est pose)" : "Annuler"),
+            h(Button, { disabled: !!props.enCours, onClick: props.onConfirmer, style: { background: "linear-gradient(135deg, #6d28d9, #7c3aed)" } },
+              props.enCours ? "Enregistrement..." : (pt.cp.length ? nbJ(pt.cp.length) + " payes + " : "") + nbJ(pt.ss.length) + " sans solde"))));
+    }
+
     // ── CARBURANT FOURNI PAR LE CLIENT ──────────────────────────────────────────
     // Certains chantiers sont conclus "carburant a la charge du client" : les equipes
     // saisissent quand meme les pleins (suivi de consommation, horametres, derives
@@ -23374,6 +23607,110 @@
         return m ? (m[dateStr] || null) : null;
       }
 
+      // ── SOLDE DE CONGES PAYES (Cortex-Paies, parametres "paies_soldes_cp") ──
+      // Le pinceau Conge ne peint plus case par case : les cases du trait sont gardees (apercu
+      // "C"), puis au relachement on compte les jours de conge paye qu'elles ajoutent (regle de
+      // la paie). Ca passe : on peint. Ca depasse : fenetre « X j payes + Y j sans solde » ou
+      // Annuler (rien n'est peint). Solde inconnu : on peint et on previent.
+      var _soldesCpPe = useState(null); var soldesCpPe = _soldesCpPe[0], setSoldesCpPe = _soldesCpPe[1];
+      useEffect(function() {
+        var annuleS = false;
+        lireSoldesCp().then(function(v) { if (!annuleS) setSoldesCpPe(v); });
+        return function() { annuleS = true; };
+      }, []);
+      var ssCouvrePe = React.useMemo(function() { return couvertureSansSolde(congesPe, personnel); }, [congesPe, personnel]);
+      var soldeCpParEmpPe = React.useMemo(function() {
+        var out = {};
+        if (!soldesCpPe) return out;
+        var parEmp = {}, feriesL = [];
+        (affectations || []).forEach(function(a) {
+          if (!a) return;
+          if ((a.typeJour || "") === "ferie") feriesL.push(a);
+          else { var kA = String(a.personnelId); if (!parEmp[kA]) parEmp[kA] = []; parEmp[kA].push(a); }
+        });
+        (personnel || []).forEach(function(emp) {
+          out[emp.id] = soldeCpDisponible(emp, soldesCpPe, (parEmp[String(emp.id)] || []).concat(feriesL), congesPe, personnel, null);
+        });
+        return out;
+      }, [soldesCpPe, affectations, congesPe, personnel]);
+      // Jours comptes en conge paye dans le mois affiche (vendredi / samedi de suite soulignes)
+      var cpMoisPe = React.useMemo(function() {
+        var outM = {}, feriesM = {}, parEmpM = {};
+        var debM = localISODate(new Date(year, monthIdx, 1)), finM = localISODate(new Date(year, monthIdx + 1, 0));
+        (affectations || []).forEach(function(a) {
+          if (!a || !a.dateAffectation) return;
+          var dA = String(a.dateAffectation).substring(0, 10), tA = a.typeJour || "travail";
+          if (tA === "ferie") { feriesM[dA] = true; return; }
+          var kA = String(a.personnelId);
+          if (!parEmpM[kA]) parEmpM[kA] = { c: {}, a: {} };
+          if (tA === "conge") parEmpM[kA].c[dA] = true; else parEmpM[kA].a[dA] = true;
+        });
+        Object.keys(parEmpM).forEach(function(kE) {
+          outM[kE] = joursCpOuvrables(parEmpM[kE].c, parEmpM[kE].a, feriesM, debM, finM, null, ssCouvrePe[kE] || {});
+        });
+        return outM;
+      }, [affectations, ssCouvrePe, year, monthIdx]);
+      var traitCongePe = React.useRef(null); // { empId: { "AAAA-MM-JJ": true } } : cases du trait en cours
+      var _traitTickPe = useState(0); var setTraitTickPe = _traitTickPe[1];
+      var _soldeFilePe = useState([]); var soldeFilePe = _soldeFilePe[0], setSoldeFilePe = _soldeFilePe[1];
+      var _soldeEnCoursPe = useState(false); var soldeEnCoursPe = _soldeEnCoursPe[0], setSoldeEnCoursPe = _soldeEnCoursPe[1];
+      function enTraitCongePe(empId, dateStr) {
+        var tC = traitCongePe.current;
+        return !!(tC && tC[empId] && tC[empId][dateStr]);
+      }
+      function ajouterTraitCongePe(empId, dateStr) {
+        if (enTraitCongePe(empId, dateStr)) return;
+        if (moisPasseVerrouille(dateStr)) return;
+        var tA = traitCongePe.current || {};
+        if (!tA[empId]) tA[empId] = {};
+        tA[empId][dateStr] = true;
+        traitCongePe.current = tA;
+        setTraitTickPe(function(x) { return x + 1; });
+      }
+      function poserCongesPe(empId, jours) {
+        jours.forEach(function(dJ) { setAffectation(empId, dJ, null, "conge"); });
+      }
+      function finTraitCongePe() {
+        var tF = traitCongePe.current;
+        if (!tF) return;
+        traitCongePe.current = null;
+        setTraitTickPe(function(x) { return x + 1; });
+        var file = [];
+        Object.keys(tF).forEach(function(kE) {
+          var emp = (personnel || []).find(function(p) { return String(p.id) === kE; });
+          if (!emp) return;
+          var jours = Object.keys(tF[kE]).sort();
+          var nomE = ((emp.prenom || "") + " " + (emp.nom || "")).trim();
+          var calc = soldesCpPe ? soldeCpDisponible(emp, soldesCpPe, affectations, congesPe, personnel, jours) : null;
+          if (!calc) {
+            poserCongesPe(emp.id, jours);
+            if (ctx.showToast) ctx.showToast("Solde de conges inconnu pour " + nomE + " (pas encore publie par Cortex-Paies) : conge pose sans controle", "info");
+            return;
+          }
+          if (calc.nouveaux.length <= calc.dispo + 0.001) { poserCongesPe(emp.id, jours); return; }
+          file.push({ emp: emp, nom: nomE, jours: jours, calc: calc });
+        });
+        if (file.length) setSoldeFilePe(function(prev) { return prev.concat(file); });
+      }
+      function arreterPeinturePe() { setPainting(false); finTraitCongePe(); }
+      function trancherSoldePe(accepte) {
+        var it = soldeFilePe[0];
+        if (!it || soldeEnCoursPe) return;
+        if (!accepte) { setSoldeFilePe(function(prev) { return prev.slice(1); }); return; }
+        var pt = partageSoldeCp(it.calc);
+        var per = periodesSansSolde(pt.ss, it.calc.feries);
+        var lignes = lignesDemandesSansSolde(it.emp, per, "Pose au planning : solde de conges payes insuffisant (" + pt.cp.length + " j payes + " + pt.ss.length + " j sans solde)", null);
+        setSoldeEnCoursPe(true);
+        supabase.from("demandes_conge").insert(lignes).select("id,demandeur_id,type_conge,nombre_jours,date_debut,date_reprise,statut").then(function(res) {
+          setSoldeEnCoursPe(false);
+          if (res.error) { alert("Rien n'a ete pose : la demande de conge sans solde n'a pas pu etre creee.\n" + res.error.message); return; }
+          poserCongesPe(it.emp.id, it.jours);
+          setCongesPe(function(prev) { return prev.concat(res.data || []); });
+          setSoldeFilePe(function(prev) { return prev.slice(1); });
+          if (ctx.showToast) ctx.showToast(it.nom + " : " + pt.cp.length + " j de conge paye + " + pt.ss.length + " j de conge sans solde", "success");
+        });
+      }
+
       // ── Delegation CE / DP lue dans les RELEVES D'HEURES du mois (absence "delegation",
       //    membres CE/DP seulement) : pastille "D" sur la case du jour + total d'heures du
       //    mois a cote du nom. Heures hors pause, comme dans le paquet Cortex-Paies.
@@ -24004,6 +24341,7 @@
             alert("Un rapport de forage ENVOYE prouve que l'employe a travaille ce jour-la : Non productif ne se pose pas par-dessus depuis le planning.\nSi la journee a ete non productive pour la machine, coche la case \"Journee non productive (0 m)\" dans le rapport : toute son equipe est alors creditee de la moyenne du site.");
             return;
           }
+          if (brush === "conge") { ajouterTraitCongePe(empId, dateStr); return; } // peint au relachement (controle du solde)
           setAffectation(empId, dateStr, null, brush);
         } else if (brush) {
           // ── Peindre un CHANTIER sous un rapport : refuse ──
@@ -24021,7 +24359,7 @@
         // Bouton de souris PAS enfonce -> on ne peint jamais au simple survol
         // (le mouseup peut etre perdu dans une boite de dialogue ou hors
         // fenetre : painting resterait bloque a true)
-        if (ev && ev.buttons === 0) { if (painting) setPainting(false); return; }
+        if (ev && ev.buttons === 0) { if (painting || traitCongePe.current) arreterPeinturePe(); return; }
         if (brush === "delegation") return; // delegation : clic par clic (fenetre), jamais au balayage
         if (painting && brush) {
           // ── Balayage : cases PROTEGEES sautees en silence ──
@@ -24049,7 +24387,8 @@
             if (typeS && typeS !== "travail") return;
             setAffectation(empId, dateStr, "", "travail");
           } else if (isPersonnelEvent(brush)) {
-            setAffectation(empId, dateStr, null, brush);
+            if (brush === "conge") ajouterTraitCongePe(empId, dateStr); // peint au relachement (controle du solde)
+            else setAffectation(empId, dateStr, null, brush);
           } else {
             setAffectation(empId, dateStr, brush, "travail");
           }
@@ -24082,8 +24421,8 @@
       })();
 
       return h("div", {
-        onMouseUp: function() { setPainting(false); },
-        onMouseLeave: function() { setPainting(false); },
+        onMouseUp: function() { arreterPeinturePe(); },
+        onMouseLeave: function() { arreterPeinturePe(); },
         style: { userSelect: "none" }
       },
         h(PageHeader, {
@@ -24302,6 +24641,21 @@
                           title: "Delegation CE / DP ce mois : " + fmtHeuresPe(tE) + " sur " + delegParEmpPe[emp.id].nbJours + " jour(s) (releves d'heures)" + (qE > 0 ? " - credit du mois : " + qE + "h" : " - aucun mandat sur la fiche") + (tropE ? " - CREDIT DEPASSE" : ""),
                           style: { fontSize: 10, fontWeight: 700, color: tropE ? "#fecaca" : "#ddd6fe", background: tropE ? "rgba(185,28,28,0.35)" : "rgba(124,58,237,0.30)", border: "1px solid " + (tropE ? "rgba(248,113,113,0.6)" : "rgba(167,139,250,0.55)"), borderRadius: 6, padding: "1px 6px" }
                         }, "Deleg. " + fmtHeuresPe(tE) + (qE > 0 ? "/" + qE + "h" : ""));
+                      })() : null,
+                      // Conges payes disponibles (solde Cortex-Paies - conges poses depuis)
+                      soldesCpPe ? (function() {
+                        var sC = soldeCpParEmpPe[emp.id];
+                        if (!sC) return h("span", {
+                          title: "Solde de conges inconnu : Cortex-Paies ne l'a pas publie pour ce salarie. Les conges se posent sans controle.",
+                          style: { fontSize: 10, fontWeight: 700, color: "#fde68a", background: "rgba(245,158,11,0.15)", border: "1px solid rgba(245,158,11,0.45)", borderRadius: 6, padding: "1px 6px" }
+                        }, "CP ?");
+                        var okC = sC.dispo > 0;
+                        var nbC = String(Math.round(sC.dispo * 10) / 10).replace(".", ",");
+                        var moisC = sC.arreteAu ? new Date(sC.arreteAu + "-01T00:00:00").toLocaleDateString("fr-FR", { month: "long", year: "numeric" }) : "";
+                        return h("span", {
+                          title: "Conges payes disponibles : " + nbC + " j = solde de " + String(sC.solde).replace(".", ",") + " j" + (moisC ? " (paie validee de " + moisC + ")" : "") + " - " + sC.poses + " j poses depuis le " + frJourPe(sC.depuis) + ". Les 2,5 j du mois en cours ne sont pas ajoutes.",
+                          style: { fontSize: 10, fontWeight: 700, color: okC ? "#86efac" : "#fda4af", background: okC ? "rgba(34,197,94,0.12)" : "rgba(244,63,94,0.15)", border: "1px solid " + (okC ? "rgba(34,197,94,0.4)" : "rgba(244,63,94,0.45)"), borderRadius: 6, padding: "1px 6px" }
+                        }, "CP " + nbC + " j");
                       })() : null
                     )
                   ),
@@ -24376,6 +24730,25 @@
                       cellStyle.color = "#d6d3d1";
                       contenu = "NP";
                       tip = libelleHorsContratPe(emp, dateStr, hcPe);
+                    }
+                    // ── Conge SANS SOLDE (demande approuvee) et suite de conge (vendredi /
+                    // samedi sans travail comptes avec le conge, comme sur la fiche de paie) ──
+                    var ssJourPe = !!(ssCouvrePe[emp.id] && ssCouvrePe[emp.id][dateStr]);
+                    if (ssJourPe && (currentType === "conge" || cgApprouve)) {
+                      cellStyle.background = "repeating-linear-gradient(45deg, #7c3aed, #7c3aed 4px, #5b21b6 4px, #5b21b6 8px)";
+                      cellStyle.opacity = 1; cellStyle.fontSize = 9; cellStyle.color = "white"; cellStyle.boxShadow = "none";
+                      contenu = "SS"; tip = "Conge sans solde (non paye, retenu sur la paie)";
+                    } else if (ssJourPe && !cellColor && !cgInfo && !jourTravailleCell && dowCell !== 0) {
+                      cellStyle.boxShadow = "inset 0 -3px 0 #a78bfa"; cellStyle.opacity = 1;
+                      tip = "Compte en conge sans solde (pas de travail prevu ce jour)";
+                    } else if (!cellColor && !cgInfo && cpMoisPe[emp.id] && cpMoisPe[emp.id][dateStr]) {
+                      cellStyle.boxShadow = "inset 0 -3px 0 #06b6d4"; cellStyle.opacity = 1;
+                      tip = "Compte en conge paye (suite du conge, pas de travail prevu ce jour)";
+                    }
+                    if (enTraitCongePe(emp.id, dateStr)) {
+                      cellStyle.background = "#06b6d4"; cellStyle.opacity = 1; cellStyle.fontSize = 9; cellStyle.color = "white";
+                      cellStyle.border = "1.5px dashed #ffffff"; cellStyle.boxShadow = "none";
+                      contenu = "C"; tip = "Conge en cours de pose : le solde est verifie au relachement";
                     }
                     // ── Delegation CE / DP du jour (releve d'heures) ──
                     // Case libre : case violette "D" ; case deja occupee (chantier,
@@ -24494,7 +24867,13 @@
               )
             ) : null
           );
-        })() : null
+        })() : null,
+        // Conge peint au-dela du solde de conges payes : partage paye / sans solde ou annulation
+        soldeFilePe.length ? h(SoldeCpInsuffisantModal, {
+          key: "solde-" + soldeFilePe[0].emp.id + "-" + soldeFilePe[0].jours[0],
+          nom: soldeFilePe[0].nom, calc: soldeFilePe[0].calc, origine: "planning", enCours: soldeEnCoursPe,
+          onConfirmer: function() { trancherSoldePe(true); }, onAnnuler: function() { trancherSoldePe(false); }
+        }) : null
       );
     }
 
@@ -35821,6 +36200,78 @@
           else if (previous && previous.statut === "approuvee") cleanupCongeSync(res.data);
         });
       };
+      // ── Approbation d'un CONGE PAYE : controle du solde (Cortex-Paies, 2026-12-16) ──
+      // Ca passe : approuve. Ca depasse : fenetre « X j payes + Y j sans solde » (la demande est
+      // coupee en deux, toutes deux approuvees) ou Annuler. Solde inconnu : approuve + avertissement.
+      var _soldeDemande = useState(null); var soldeDemande = _soldeDemande[0], setSoldeDemande = _soldeDemande[1];
+      var _soldeVerif = useState(null); var soldeVerif = _soldeVerif[0], setSoldeVerif = _soldeVerif[1];
+      var approuverCongeAvecSolde = function(c) {
+        var tC = String(c.type_conge || "").toLowerCase();
+        var empS = resolvePersonnel(c.demandeur_id);
+        var joursS = congeJoursOuvres(c);
+        if (tC.indexOf("maladie") >= 0 || tC.indexOf("sans") >= 0 || !empS || !joursS.length) { updateCongeStatut(c.id, "approuvee"); return; }
+        if (soldeVerif) return;
+        setSoldeVerif(c.id);
+        var nomS = ((empS.prenom || "") + " " + (empS.nom || "")).trim();
+        chargerContexteSoldeCp(empS).then(function(cx) {
+          setSoldeVerif(null);
+          var calc = soldeCpDisponible(empS, cx.soldes, cx.affectations, cx.demandes.filter(function(x) { return x.id !== c.id; }), [empS], joursS);
+          if (!calc) {
+            if (showToast) showToast("Solde de conges inconnu pour " + nomS + " (pas encore publie par Cortex-Paies) : approuve sans controle", "info");
+            updateCongeStatut(c.id, "approuvee");
+            return;
+          }
+          if (calc.nouveaux.length <= calc.dispo + 0.001) { updateCongeStatut(c.id, "approuvee"); return; }
+          setSoldeDemande({ c: c, emp: empS, nom: nomS, calc: calc, enCours: false });
+        }).catch(function(e) {
+          setSoldeVerif(null);
+          alert("Verification du solde de conges impossible : " + ((e && e.message) || e) + "\nLa demande n'est pas approuvee : reessaie.");
+        });
+      };
+      var trancherSoldeDemande = function(accepte) {
+        var sd = soldeDemande;
+        if (!sd || sd.enCours) return;
+        if (!accepte) { setSoldeDemande(null); return; }
+        var c = sd.c, pt = partageSoldeCp(sd.calc);
+        var per = periodesSansSolde(pt.ss, sd.calc.feries);
+        var maintenant = new Date().toISOString();
+        setSoldeDemande(Object.assign({}, sd, { enCours: true }));
+        var echec = function(msg) {
+          setSoldeDemande(function(p) { return p ? Object.assign({}, p, { enCours: false }) : p; });
+          alert(msg);
+        };
+        var fini = function(msg) { setSoldeDemande(null); if (showToast) showToast(msg, "success"); };
+        if (!pt.cp.length || !per.length) {
+          // Aucun jour couvert par le solde : la demande entiere passe en conges sans solde
+          supabase.from("demandes_conge").update({ statut: "approuvee", valide_at: maintenant, type_conge: "sans_solde" }).eq("id", c.id).select().single().then(function(res) {
+            if (res.error) { echec("Erreur mise a jour : " + res.error.message); return; }
+            setConges(function(prev) { return prev.map(function(x) { return x.id === c.id ? res.data : x; }); });
+            syncCongeApprouve(res.data);
+            fini("Demande approuvee en conges sans solde (" + pt.ss.length + " j)");
+          });
+          return;
+        }
+        // 1) parties SANS SOLDE (approuvees) ; 2) la demande d'origine raccourcie aux jours payes
+        var lignesS = lignesDemandesSansSolde(sd.emp, per, "Partie sans solde de la demande #" + c.id + " (solde de conges payes insuffisant)", c);
+        supabase.from("demandes_conge").insert(lignesS).select().then(function(resI) {
+          if (resI.error) { echec("Rien n'a ete approuve : la partie sans solde n'a pas pu etre creee.\n" + resI.error.message); return; }
+          var debutSS = per[0].debut;
+          var nbCal = Math.round((new Date(debutSS + "T00:00:00").getTime() - new Date(String(c.date_debut).substring(0, 10) + "T00:00:00").getTime()) / 86400000);
+          supabase.from("demandes_conge").update({ statut: "approuvee", valide_at: maintenant, date_reprise: debutSS, nombre_jours: nbCal }).eq("id", c.id).select().single().then(function(resU) {
+            if (resU.error) {
+              // Pas de partie sans solde orpheline : on la retire
+              supabase.from("demandes_conge").delete().in("id", (resI.data || []).map(function(x) { return x.id; })).then(function() {});
+              echec("Erreur mise a jour : " + resU.error.message);
+              return;
+            }
+            setConges(function(prev) { return prev.map(function(x) { return x.id === c.id ? resU.data : x; }).concat(resI.data || []); });
+            syncCongeApprouve(resU.data).then(function() {
+              return (resI.data || []).reduce(function(pr, row) { return pr.then(function() { return syncCongeApprouve(row); }); }, Promise.resolve());
+            });
+            fini("Demande coupee : " + pt.cp.length + " j de conges payes + " + pt.ss.length + " j de conges sans solde, toutes deux approuvees");
+          });
+        });
+      };
       // Suppression definitive d'une demande d'intervention (admin uniquement)
       var deleteIntervention = function(c) {
         var name = personnelLabel(c.demandeur_id) || ("Demandeur #" + c.demandeur_id);
@@ -36788,7 +37239,7 @@
               c.raison ? h("div", null, sectionTitle("Raison"), h("div", { style: { fontSize: 13, color: "#cbd5e1", padding: 12, background: "rgba(0,0,0,0.20)", borderRadius: 8 } }, c.raison)) : null,
               c.signature_employe_png ? h("div", null, sectionTitle("Signature employe"), sigBox(c.signature_employe_png)) : null,
               h("div", { style: { display: "flex", gap: 10, marginTop: 16, flexWrap: "wrap" } },
-                c.statut === "en_attente" ? actionBtn({ label: "Approuver", icon: "check", color: "green", onClick: function() { updateCongeStatut(c.id, "approuvee"); setExpanded(null); } }) : null,
+                c.statut === "en_attente" ? actionBtn({ label: soldeVerif === c.id ? "Verification du solde..." : "Approuver", icon: "check", color: "green", onClick: function() { approuverCongeAvecSolde(c); setExpanded(null); } }) : null,
                 c.statut === "en_attente" ? actionBtn({ label: "Refuser", icon: "x", color: "red", onClick: function() { if (confirm("Refuser cette demande ?")) { updateCongeStatut(c.id, "refusee"); setExpanded(null); } } }) : null,
                 c.statut !== "en_attente" ? actionBtn({ label: "Re-mettre en attente", icon: "rotate-ccw", color: "neutral", onClick: function() { updateCongeStatut(c.id, "en_attente"); } }) : null,
                 canEditSoumissions ? actionBtn({ label: "Supprimer", icon: "trash-2", color: "red", onClick: function() { deleteConge(c); } }) : null
@@ -40011,6 +40462,11 @@
                         tab === "soumissions_rapports" ? raps : [];
 
       return h("div", null,
+        // Conge paye au-dela du solde : partage paye / sans solde ou annulation
+        soldeDemande ? h(SoldeCpInsuffisantModal, {
+          nom: soldeDemande.nom, calc: soldeDemande.calc, origine: "demande", enCours: soldeDemande.enCours,
+          onConfirmer: function() { trancherSoldeDemande(true); }, onAnnuler: function() { trancherSoldeDemande(false); }
+        }) : null,
         h(PageHeader, {
           title: h(IconText, { icon: "inbox", size: 20 }, "Soumissions employes"),
           subtitle: "Validation et traitement des soumissions venant de l'app Employes",
