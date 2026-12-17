@@ -26,6 +26,7 @@
 // =====================================================================
 const { jetonGoogle, cleCompteService, adresseDuDomaine, SCOPE_GMAIL, SCOPE_AGENDA, SCOPE_ENVOI, DOMAINE } = require('./_google.js');
 const { identiteAdmin, urlSupabase } = require('./_identite.js');
+const { construireMime } = require('./_mime.js'); // MIME partage avec /api/paie-envoi
 
 const ORIGINES = ['https://employes-psi.vercel.app', 'https://app.wallislabel.nc', 'https://maintennance-app.vercel.app'];
 const EMPLOYES_IDENTITE = 'https://employes-psi.vercel.app/api/pin-identite';
@@ -123,15 +124,9 @@ const RE_EMAIL = /^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}$/;
 const MAX_ENVOIS_JOUR = 40;
 const MAX_PHOTOS = 5;
 const MAX_PHOTOS_B64 = 3400000; // corps de requete Vercel <= 4,5 Mo
-// Mot d'en-tete : ASCII tel quel, sinon RFC 2047 (=?UTF-8?B?...?=)
-function motEntete(s) {
-  const t = String(s || '').replace(/[\r\n]+/g, ' ').trim();
-  return /^[\x20-\x7e]*$/.test(t) ? t : '=?UTF-8?B?' + Buffer.from(t, 'utf8').toString('base64') + '?=';
-}
 function decoderMots(v) {
   return String(v || '').replace(/=\?UTF-8\?B\?([A-Za-z0-9+/=]+)\?=/gi, (x, b) => { try { return Buffer.from(b, 'base64').toString('utf8'); } catch (e) { return x; } });
 }
-function base64Lignes(buf) { return buf.toString('base64').replace(/(.{76})/g, '$1\r\n'); }
 // "a@b.nc, c@d.nc" ou ["a@b.nc"] -> liste validee (max n, sans doublon)
 function adresses(v, max, nomChamp) {
   const brut = Array.isArray(v) ? v : String(v || '').split(/[,;\s]+/);
@@ -158,31 +153,6 @@ function signature(moi) {
   const lib = String(moi.boite || '').split('@')[0].toUpperCase();
   if (moi.type === 'employe') return moi.nom + '\nWallis-Label - équipe ' + lib + '\n' + moi.boite;
   return moi.nom + '\nWallis-Label\n' + moi.boite;
-}
-function construireMime(o) {
-  const frontiere = 'wl_' + require('crypto').randomBytes(12).toString('hex');
-  const crlf = (s) => String(s).replace(/\r?\n/g, '\r\n');
-  const h = [];
-  h.push('From: ' + motEntete(o.nomExpediteur) + ' <' + o.de + '>');
-  h.push('To: ' + o.a.join(', '));
-  if (o.cc.length) h.push('Cc: ' + o.cc.join(', '));
-  h.push('Subject: ' + motEntete(o.objet));
-  if (o.inReplyTo) h.push('In-Reply-To: ' + o.inReplyTo);
-  if (o.references) h.push('References: ' + o.references);
-  h.push('X-Wallis-Employe: ' + motEntete(o.par));
-  h.push('MIME-Version: 1.0');
-  const corps = base64Lignes(Buffer.from(crlf(o.texte), 'utf8'));
-  if (!o.photos.length) {
-    h.push('Content-Type: text/plain; charset="UTF-8"', 'Content-Transfer-Encoding: base64');
-    return h.join('\r\n') + '\r\n\r\n' + corps + '\r\n';
-  }
-  h.push('Content-Type: multipart/mixed; boundary="' + frontiere + '"');
-  let m = h.join('\r\n') + '\r\n\r\n';
-  m += '--' + frontiere + '\r\nContent-Type: text/plain; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n' + corps + '\r\n';
-  o.photos.forEach((p) => {
-    m += '--' + frontiere + '\r\nContent-Type: ' + p.type + '; name="' + p.nom + '"\r\nContent-Disposition: attachment; filename="' + p.nom + '"\r\nContent-Transfer-Encoding: base64\r\n\r\n' + base64Lignes(Buffer.from(p.data, 'base64')) + '\r\n';
-  });
-  return m + '--' + frontiere + '--\r\n';
 }
 async function tracerEnvoi(moi, details) {
   try {

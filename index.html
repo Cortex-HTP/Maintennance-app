@@ -2548,9 +2548,23 @@
       });
       return agg;
     }
+    // Email de paie refuse (meme regle que le serveur api/paie-envoi.js) : boite de MACHINE,
+    // adresse de service (contact@, compta@...) ou adresse portee par plusieurs fiches
+    var PAIE_LOCAUX_PARTAGES = ["noreply", "no-reply", "ne-pas-repondre", "contact", "info", "infos", "compta", "comptabilite", "rh", "paie", "paies",
+      "admin", "administration", "bureau", "direction", "secretariat", "accueil", "atelier", "facturation", "factures", "commercial", "support",
+      "postmaster", "webmaster", "exploitation", "chantier", "chantiers", "magasin", "stock", "achats", "devis"];
+    function paieEmailRefuse(email, emailsMachines, personnelTous) {
+      var e = String(email || "").trim().toLowerCase();
+      if (!e) return false; // pas d adresse : rien a refuser (email vide dans le paquet)
+      if ((emailsMachines || []).indexOf(e) >= 0) return true;
+      if (PAIE_LOCAUX_PARTAGES.indexOf(e.split("@")[0]) >= 0) return true;
+      var n = (personnelTous || []).filter(function(p) { return p && String(p.email || "").trim().toLowerCase() === e; }).length;
+      return n > 1;
+    }
     // Construit le paquet paie d'un mois (moisIdx 0-base). deps :
     // { personnel (sans mecaniciens), affectations, demandesConge, chantiers, paliers,
-    //   saisies, relevesJourn (unifies), rapportsForage, relevesHeures }
+    //   saisies, relevesJourn (unifies), rapportsForage, relevesHeures,
+    //   emailsMachines?, personnelTous? (email / emailRefuse de chaque salarie) }
     function construirePaquetPaies(annee, moisIdx, deps) {
       var bounds = paiesMoisCivil(annee, moisIdx);       // pointage, absences, conges, jours payes, HS
       var boundsPrimes = paiesBounds(annee, moisIdx);    // primes de metrage seulement (26 -> 25)
@@ -3006,6 +3020,10 @@
         employes.push({
           nom: String(emp.nom || "").trim(), prenom: String(emp.prenom || "").trim(),
           code: emp.code || "",
+          // Email de la fiche Personnel (bulletin / fin de contrat envoyes par Cortex-Paies) ;
+          // emailRefuse = boite de machine ou adresse partagee (le serveur refusera l envoi)
+          email: String(emp.email || "").trim(),
+          emailRefuse: paieEmailRefuse(emp.email, deps.emailsMachines, deps.personnelTous || personnel),
           salaireFiche: salaireP,
           alerteSalaire: alerteSalaire, // null = OK ; texte = salaire < 1 000 F a verifier (Cortex-Paies)
           typeContrat: emp.typeContrat || "CDI",
@@ -3173,7 +3191,9 @@
               .gte("date_releve", debutDonnees).order("id"); }),
             fetchAllRows(function() { return supabase.from("demandes_conge")
               .select("id,demandeur_id,type_conge,nombre_jours,date_debut,date_reprise,statut")
-              .in("statut", ["en_attente", "approuvee"]).order("id"); })
+              .in("statut", ["en_attente", "approuvee"]).order("id"); }),
+            // Boites de MACHINE (emails_boites m:) : adresse refusee pour les emails de paie (emailRefuse)
+            Promise.resolve(supabase.from("emails_boites").select("cle,email_societe").like("cle", "m:%")).then(function(r) { return r; }, function() { return { data: [] }; })
           ]).then(function(res) {
             if (cancelled) return;
             if (res[0].error || res[1].error) { console.warn("[paies-publish] lecture releves/conges en echec, publication sautee"); return; }
@@ -3190,7 +3210,10 @@
               saisies: ctx.dbSaisies || {},
               relevesJourn: ctx.dbRelevesJourn || [],
               rapportsForage: ctx.dbRapportsForage || [],
-              relevesHeures: relevesHeures
+              relevesHeures: relevesHeures,
+              // Emails de paie (Cortex-Paies -> /api/paie-envoi) : boites de machine + toutes les fiches
+              emailsMachines: ((res[2] && !res[2].error && res[2].data) || []).map(function(b) { return String(b.email_societe || "").trim().toLowerCase(); }).filter(Boolean),
+              personnelTous: loadPersonnelFromParametres(ctx.parametres)
             };
             if (!deps.personnel.length) return; // personnel illisible = chargement incomplet
             [moisAvantPrec, moisPrecedent, moisCourant].forEach(function(m) {
