@@ -2372,6 +2372,19 @@
       }
       return false;
     }
+    // Montant saisi sur la fiche (salaire) : "200000", "200 000", "200.000", "200,000",
+    // "1.234.567" -> separateurs de milliers retires ; "200000.50" / "1500,5" -> decimale.
+    // Avant (audit 2026-12-17) : parseFloat("200.000") = 200 F. Renvoie 0 si illisible.
+    function parserMontantFiche(v) {
+      if (v == null) return 0;
+      if (typeof v === "number") return isFinite(v) ? v : 0;
+      var t = String(v).replace(/[\s\u00a0\u202f\u0027]/g, "").replace(/(F|XPF|CFP|FCFP)$/i, "");
+      if (!t) return 0;
+      if (/^\d{1,3}([.,]\d{3})+$/.test(t)) t = t.replace(/[.,]/g, "");
+      else t = t.replace(/,/g, ".");
+      var n = parseFloat(t);
+      return isFinite(n) ? n : 0;
+    }
     function paiesHhmmToMin(s) {
       if (s == null || s === "") return 0;
       if (typeof s === "number") return s;
@@ -2633,6 +2646,125 @@
           else if (tj === "arret") compte.arret += 1;
           else compte.travail += 1;
         });
+        // MALADIE EN JOURS CALENDAIRES : la paie retient 1/30e par jour CALENDAIRE de l'arret
+        // (certificat medical), pas par jour ouvre du planning. Sources = demandes de conge
+        // maladie approuvees (date_debut -> date_reprise EXCLUE) + jours peints "maladie" au
+        // planning, bornees a la fenetre de paie. Calcule AVANT les conges payes : un jour de
+        // maladie n'est jamais un conge paye et arrete la suite d'un conge (audit 2026-12-17).
+        var hashEmp = hashCodePersonnel(emp.code || ("u" + emp.id));
+        var malCal = 0, aDemandeMaladie = false, premierArret = true, joursMal100 = 0;
+        var datesMal = {}; // dedoublonnage : deux demandes qui se chevauchent ne retiennent pas 2x le meme jour
+        function lendemainP(dX, n) { var dL = new Date(dX + "T00:00:00"); dL.setDate(dL.getDate() + n); return localISODate(dL); }
+        // Jours TRAVAILLES prouves (releve d'heures non refuse hors absence) : separent deux arrets
+        var relTravEmp = {};
+        (deps.relevesHeures || []).forEach(function(r) {
+          if (!r || String(r.statut || "") === "refuse" || estAbsenceReleve(r)) return;
+          if (String(r.personnel_id) !== String(hashEmp) && String(r.personnel_id) !== String(emp.id)) return;
+          relTravEmp[String(r.date_releve || "").substring(0, 10)] = true;
+        });
+        // Segments d'arret { debut, fin (INCLUSE) } : demandes approuvees...
+        var segsMal = [];
+        (deps.demandesConge || []).forEach(function(dc) {
+          if (!dc || dc.statut !== "approuvee") return;
+          if (String(dc.demandeur_id) !== String(emp.id) && String(dc.demandeur_id) !== String(hashEmp)) return;
+          if (String(dc.type_conge || "").toLowerCase().indexOf("maladie") < 0) return;
+          var dDeb = String(dc.date_debut || "").substring(0, 10);
+          var dRep = String(dc.date_reprise || "").substring(0, 10); // jour de RETOUR (non retenu)
+          // Sans date de reprise : repli sur nombre_jours (jours calendaires), sinon un vieil arret
+          // ouvert retiendrait ~30 jours TOUS les mois indefiniment.
+          var maxJ = dRep ? 0 : Math.max(0, Math.round(parseFloat(dc.nombre_jours) || 0));
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(dDeb) || (!dRep && maxJ === 0) || (dRep && dRep <= dDeb)) return;
+          segsMal.push({ debut: dDeb, fin: dRep ? lendemainP(dRep, -1) : lendemainP(dDeb, maxJ - 1), reprise: dRep || null });
+        });
+        // ... et MALADIE PEINTE AU PLANNING = APPROUVEE (consigne du gerant, 2026-11-04) : les jours
+        // peints "maladie" forment des ARRETS calendaires. Un arret court du 1er jour peint a la
+        // VEILLE de la reprise (prochaine affectation non-maladie), week-ends et jours non peints
+        // compris (c'est ce qui convertit 4 j ouvres de la semaine de 4 jours en 7 j calendaires).
+        // Sans reprise visible : prolongation plafonnee a 3 jours apres le dernier jour peint, et
+        // jamais au-dela de la veille de la reprise d'une demande approuvee qui couvre l'arret.
+        var malPeintsEmp = [], presencesEmp = {}, travailEmp = {};
+        affectations.forEach(function(a) {
+          if (a.personnelId !== emp.id || !a.dateAffectation) return;
+          var dpa = String(a.dateAffectation).substring(0, 10);
+          var tpa = a.typeJour || "travail";
+          if (tpa === "maladie") malPeintsEmp.push(dpa);
+          else {
+            presencesEmp[dpa] = true;
+            if (tpa !== "ferie") travailEmp[dpa] = true; // ferie : pas une reprise du travail
+          }
+        });
+        malPeintsEmp.sort();
+        // Regroupe en runs : jours peints successifs separes d'au plus 3 jours sans presence
+        var runs = [];
+        malPeintsEmp.forEach(function(dp) {
+          var dernier = runs.length ? runs[runs.length - 1] : null;
+          if (dernier) {
+            var ecartJ = Math.round((new Date(dp + "T00:00:00") - new Date(dernier.fin + "T00:00:00")) / 86400000);
+            var presenceEntre = false;
+            for (var e = 1; e < ecartJ; e++) {
+              var dEntre = new Date(dernier.fin + "T00:00:00"); dEntre.setDate(dEntre.getDate() + e);
+              if (presencesEmp[localISODate(dEntre)]) presenceEntre = true;
+            }
+            if (ecartJ >= 0 && ecartJ <= 4 && !presenceEntre) { if (dp > dernier.fin) dernier.fin = dp; return; }
+          }
+          runs.push({ debut: dp, fin: dp });
+        });
+        runs.forEach(function(rn) {
+          // Certificat connu : la prolongation s'arrete a la veille de sa reprise
+          var plafondE = null;
+          segsMal.forEach(function(sg) {
+            if (sg.reprise && sg.debut <= rn.fin && sg.fin >= rn.debut && (plafondE === null || sg.fin > plafondE)) plafondE = sg.fin;
+          });
+          var curE = new Date(rn.fin + "T00:00:00");
+          for (var x = 0; x < 3; x++) {
+            curE.setDate(curE.getDate() + 1);
+            var dsE = localISODate(curE);
+            if (presencesEmp[dsE] || relTravEmp[dsE]) break;
+            if (plafondE !== null && dsE > plafondE) break;
+            rn.finEtendue = dsE;
+          }
+          segsMal.push({ debut: rn.debut, fin: rn.finEtendue || rn.fin, reprise: null });
+        });
+        // ARRETS : segments qui se chevauchent ou s'enchainent (prolongation : la suivante commence
+        // au plus 3 jours apres la reprise de la precedente, week-end compris, sans jour travaille
+        // entre les deux) = UN SEUL arret pour le maintien 100 % / 90 %.
+        segsMal.sort(function(a, b) { return a.debut < b.debut ? -1 : (a.debut > b.debut ? 1 : 0); });
+        var arretsMal = [];
+        segsMal.forEach(function(sg) {
+          var ar = arretsMal.length ? arretsMal[arretsMal.length - 1] : null;
+          if (ar && sg.debut <= lendemainP(ar.fin, 4)) {
+            var travailEntre = false;
+            for (var dT = lendemainP(ar.fin, 1); dT < sg.debut; dT = lendemainP(dT, 1)) {
+              if (travailEmp[dT] || relTravEmp[dT]) { travailEntre = true; break; }
+            }
+            if (!travailEntre) { if (sg.fin > ar.fin) ar.fin = sg.fin; sg.arret = ar; return; }
+          }
+          sg.arret = { debut: sg.debut, fin: sg.fin };
+          arretsMal.push(sg.arret);
+        });
+        // Premiere absence de l'ANNEE CIVILE (maintien 100 % / 90 % du prestataire) = aucun autre
+        // arret du meme salarie commence avant lui dans la meme annee civile.
+        arretsMal.forEach(function(ar, iA) {
+          ar.premiere = !arretsMal.some(function(ar2, iB) { return iB !== iA && ar2.debut.substring(0, 4) === ar.debut.substring(0, 4) && ar2.debut < ar.debut; });
+        });
+        // Jours du mois = jours COUVERTS par les segments (certificat / planning ; le week-end entre
+        // une reprise vendredi et une prolongation lundi n'est pas retenu), du 1er jour du segment
+        // OU du 1er du mois, au plus tard des deux : un arret long commence il y a des mois doit
+        // atteindre le mois paye (audit 2026-12-17 : plafond de 90 / 45 jours depuis le debut).
+        segsMal.forEach(function(sg) {
+          if (sg.debut > finISO || sg.fin < debutISO) return;
+          aDemandeMaladie = true;
+          if (!sg.arret.premiere) premierArret = false;
+          var dM = sg.debut > debutISO ? sg.debut : debutISO;
+          var dMFin = sg.fin < finISO ? sg.fin : finISO;
+          for (var gM = 0; dM <= dMFin && gM < 40; gM++) {
+            if (dansFenetreEmploi(emp, dM) && !datesMal[dM]) {
+              datesMal[dM] = true; malCal += 1;
+              if (sg.arret.premiere) joursMal100 += 1;
+            }
+            dM = lendemainP(dM, 1);
+          }
+        });
         // CONGES PAYES = PLANNING EMPLOYES UNIQUEMENT (decision du gerant, 2026-12-02), decomptes
         // selon la LOI en JOURS OUVRABLES (lundi -> samedi) : du premier jour d'absence a la VEILLE
         // de la reprise. Avec la semaine de 4 jours, les vendredi et samedi NON TRAVAILLES qui
@@ -2651,7 +2783,8 @@
           var dA = String(a.dateAffectation).substring(0, 10);
           var tA = a.typeJour || "travail";
           if (tA === "conge") {
-            if (estSansSolde(dA)) { if (dA >= debutISO && dA <= finISO && dansFenetreEmploi(emp, dA) && new Date(dA + "T00:00:00").getDay() !== 0) sansSoldeMois[dA] = true; }
+            // Ferie jamais en sans solde (la synchro a pu peindre "conge" sur le jeudi ferie)
+            if (estSansSolde(dA)) { if (dA >= debutISO && dA <= finISO && !feriesTous[dA] && dansFenetreEmploi(emp, dA) && new Date(dA + "T00:00:00").getDay() !== 0) sansSoldeMois[dA] = true; }
             else congeTous[dA] = true;
           } else if (tA !== "ferie") autreTous[dA] = true; // travail, maladie, chomage... : la semaine n'est pas un conge complet
         });
@@ -2667,8 +2800,12 @@
           sansSoldeMois[dS] = true;
         });
         // Regle UNIQUE de decompte (joursCpOuvrables, partagee avec le controle du solde au
-        // planning et a l'approbation des demandes)
-        var cpOuvrables = joursCpOuvrables(congeTous, autreTous, feriesTous, debutISO, finISO, function(dF) { return dansFenetreEmploi(emp, dF); }, ssCouvreEmp);
+        // planning et a l'approbation des demandes). Les jours de MALADIE (demande approuvee ou
+        // planning) bloquent comme un sans solde : jamais conge paye, et la suite d'un conge s'y
+        // arrete (CP lundi -> jeudi puis arret des le vendredi : ven/sam = maladie seulement).
+        var bloqueCp = Object.assign({}, ssCouvreEmp);
+        Object.keys(datesMal).forEach(function(dB) { bloqueCp[dB] = true; });
+        var cpOuvrables = joursCpOuvrables(congeTous, autreTous, feriesTous, debutISO, finISO, function(dF) { return dansFenetreEmploi(emp, dF); }, bloqueCp);
         compte.conge = Object.keys(cpOuvrables).length;
         // Dates des conges (affichees sur le bulletin Cortex-Paies) : jours comptes regroupes en
         // periodes [debut, fin] ; un dimanche ou un ferie entre deux jours ne coupe pas la periode.
@@ -2734,114 +2871,6 @@
           var tp = String(dc.type_conge || "absence");
           if (demAttenteTypes.indexOf(tp) < 0) demAttenteTypes.push(tp);
         });
-        // MALADIE EN JOURS CALENDAIRES : la paie retient 1/30e par jour CALENDAIRE de l'arret
-        // (certificat medical), pas par jour ouvre du planning. Source = demandes de conge
-        // maladie approuvees (date_debut -> date_reprise EXCLUE), bornees a la fenetre de paie.
-        var hashEmp = hashCodePersonnel(emp.code || ("u" + emp.id));
-        var malCal = 0, aDemandeMaladie = false, premierArret = true;
-        var datesMal = {}; // dedoublonnage : deux demandes qui se chevauchent ne retiennent pas 2x le meme jour
-        var debutPlusAncien = null;
-        (deps.demandesConge || []).forEach(function(dc) {
-          if (!dc || dc.statut !== "approuvee") return;
-          if (String(dc.demandeur_id) !== String(emp.id) && String(dc.demandeur_id) !== String(hashEmp)) return;
-          if (String(dc.type_conge || "").toLowerCase().indexOf("maladie") < 0) return;
-          var dDeb = String(dc.date_debut || "").substring(0, 10);
-          var dRep = String(dc.date_reprise || "").substring(0, 10); // jour de RETOUR (non retenu)
-          // Sans date de reprise : repli sur nombre_jours (comme buildCongesParEmploye), sinon un
-          // vieil arret ouvert retiendrait ~30 jours TOUS les mois indefiniment.
-          var maxJ = dRep ? 1000 : Math.max(0, Math.round(parseFloat(dc.nombre_jours) || 0));
-          if (!dDeb || (!dRep && maxJ === 0)) return;
-          // La demande chevauche-t-elle la fenetre de paie ? (sinon elle ne concerne pas ce mois :
-          // le drapeau ne doit PAS etre leve, le repli planning doit rester possible)
-          var finArret = dRep || localISODate(new Date(new Date(dDeb + "T00:00:00").getTime() + maxJ * 86400000));
-          if (dDeb > finISO || finArret <= debutISO) return;
-          aDemandeMaladie = true;
-          if (debutPlusAncien === null || dDeb < debutPlusAncien) debutPlusAncien = dDeb;
-          var cur = new Date(dDeb + "T00:00:00");
-          var joursArret = 0, garde2 = 0;
-          while (garde2 < 90) {
-            var dsM = localISODate(cur);
-            if (dsM > finISO) break;
-            if (dRep && dsM >= dRep) break;
-            if (!dRep && joursArret >= maxJ) break;
-            if (dsM >= debutISO && dansFenetreEmploi(emp, dsM) && !datesMal[dsM]) { datesMal[dsM] = true; malCal += 1; }
-            joursArret++;
-            cur.setDate(cur.getDate() + 1);
-            garde2++;
-          }
-        });
-        // MALADIE PEINTE AU PLANNING = APPROUVEE (consigne du gerant, 2026-11-04) : les jours
-        // peints "maladie" forment des ARRETS calendaires. Un arret court du 1er jour peint a la
-        // VEILLE de la reprise (prochaine affectation non-maladie), week-ends et jours non peints
-        // compris (c'est ce qui convertit 4 j ouvres de la semaine de 4 jours en 7 j calendaires).
-        // Sans reprise visible : prolongation plafonnee a 3 jours apres le dernier jour peint.
-        var malPeintsEmp = [], presencesEmp = {};
-        affectations.forEach(function(a) {
-          if (a.personnelId !== emp.id || !a.dateAffectation) return;
-          var dpa = String(a.dateAffectation).substring(0, 10);
-          if ((a.typeJour || "travail") === "maladie") malPeintsEmp.push(dpa);
-          else presencesEmp[dpa] = true;
-        });
-        malPeintsEmp.sort();
-        // Regroupe en runs : jours peints successifs separes d'au plus 3 jours sans presence
-        var runs = [];
-        malPeintsEmp.forEach(function(dp) {
-          var dernier = runs.length ? runs[runs.length - 1] : null;
-          if (dernier) {
-            var ecartJ = Math.round((new Date(dp + "T00:00:00") - new Date(dernier.fin + "T00:00:00")) / 86400000);
-            var presenceEntre = false;
-            for (var e = 1; e < ecartJ; e++) {
-              var dEntre = new Date(dernier.fin + "T00:00:00"); dEntre.setDate(dEntre.getDate() + e);
-              if (presencesEmp[localISODate(dEntre)]) presenceEntre = true;
-            }
-            if (ecartJ >= 1 && ecartJ <= 4 && !presenceEntre) { dernier.fin = dp; return; }
-          }
-          runs.push({ debut: dp, fin: dp });
-        });
-        runs.forEach(function(rn) {
-          // extension jusqu'a la veille de la reprise, plafonnee a 3 jours apres le dernier jour peint
-          var curE = new Date(rn.fin + "T00:00:00");
-          for (var x = 0; x < 3; x++) {
-            curE.setDate(curE.getDate() + 1);
-            var dsE = localISODate(curE);
-            if (presencesEmp[dsE]) break;
-            rn.finEtendue = dsE;
-          }
-          var finArr = rn.finEtendue || rn.fin;
-          if (rn.debut > finISO || finArr < debutISO) return;
-          aDemandeMaladie = true;
-          if (debutPlusAncien === null || rn.debut < debutPlusAncien) debutPlusAncien = rn.debut;
-          var curM2 = new Date(rn.debut + "T00:00:00");
-          var gardeM2 = 0;
-          while (gardeM2 < 45) {
-            var dsM2 = localISODate(curM2);
-            if (dsM2 > finArr || dsM2 > finISO) break;
-            if (dsM2 >= debutISO && dansFenetreEmploi(emp, dsM2) && !datesMal[dsM2]) { datesMal[dsM2] = true; malCal += 1; }
-            curM2.setDate(curM2.getDate() + 1);
-            gardeM2++;
-          }
-        });
-        // Premiere absence de l'ANNEE CIVILE ? (maintien 100 % / 90 % du prestataire) = aucune
-        // autre maladie du meme salarie - demande approuvee OU jours peints - commencee avant
-        // l'arret de ce mois, dans la meme annee civile. Les jours du MEME arret (runs colles a
-        // moins de 4 jours du debut) ne comptent pas comme une absence anterieure.
-        if (aDemandeMaladie && debutPlusAncien) {
-          var anneeArret = debutPlusAncien.substring(0, 4);
-          (deps.demandesConge || []).forEach(function(dc) {
-            if (!dc || dc.statut !== "approuvee") return;
-            if (String(dc.demandeur_id) !== String(emp.id) && String(dc.demandeur_id) !== String(hashEmp)) return;
-            if (String(dc.type_conge || "").toLowerCase().indexOf("maladie") < 0) return;
-            var dDeb2 = String(dc.date_debut || "").substring(0, 10);
-            if (dDeb2 && dDeb2.substring(0, 4) === anneeArret && dDeb2 < debutPlusAncien) premierArret = false;
-          });
-          runs.forEach(function(rn) {
-            if (rn.debut.substring(0, 4) !== anneeArret) return;
-            var finAvant = rn.finEtendue || rn.fin;
-            // run termine plus de 3 jours avant le debut de l'arret du mois = absence anterieure
-            var ecartAv = Math.round((new Date(debutPlusAncien + "T00:00:00") - new Date(finAvant + "T00:00:00")) / 86400000);
-            if (rn.debut < debutPlusAncien && ecartAv > 3) premierArret = false;
-          });
-        }
         // CDD : JOURS SANS TRAVAIL (decision du gerant, 2026-12-16). Jour de semaine (lundi ->
         // jeudi) du contrat, deja passe, non ferie, sans RIEN au planning, sans releve d'heures ni
         // demande approuvee = jour non travaille. Cortex-Paies le pose en conges payes tant que le
@@ -2850,15 +2879,27 @@
         var datesSansTravail = [];
         if (String(emp.typeContrat || "") === "CDD") {
           var aujST = localISODate(new Date());
-          var relST = {};
-          (deps.relevesHeures || []).forEach(function(r) {
-            if (!r || String(r.statut || "") === "refuse" || estAbsenceReleve(r)) return;
-            if (String(r.personnel_id) !== String(hashEmp) && String(r.personnel_id) !== String(emp.id)) return;
-            relST[String(r.date_releve || "").substring(0, 10)] = true;
+          var relST = relTravEmp; // releves d'heures de travail (non refuses, hors absence)
+          // Present dans l'EQUIPE d'un rapport de forage envoye (identite = m.id, code fiche ; repli
+          // sur le nom si le membre n'a pas de code) ou auteur du rapport = jour TRAVAILLE, meme
+          // sans releve d'heures (cf. presence du planning, rapportsAvecDelegations)
+          var rapST = {};
+          var nomKST = String((emp.prenom || "") + " " + (emp.nom || "")).toLowerCase().trim().split(/\s+/).filter(Boolean).sort().join(" ");
+          (deps.rapportsForage || []).forEach(function(rf) {
+            if (!rf || rf.statut === "brouillon" || !rf.date_rapport) return;
+            var dRf = String(rf.date_rapport).substring(0, 10);
+            if (dRf < debutISO || dRf > finISO) return;
+            var dedansRf = rf.personnel_id != null && String(rf.personnel_id) === String(hashEmp);
+            (rf.equipe || []).forEach(function(m) {
+              if (dedansRf || !m) return;
+              if (m.id) { if (String(m.id) === String(emp.code || "") || String(m.id) === String(emp.id)) dedansRf = true; return; }
+              if (m.nom && nomKST && String(m.nom).toLowerCase().trim().split(/\s+/).filter(Boolean).sort().join(" ") === nomKST) dedansRf = true;
+            });
+            if (dedansRf) rapST[dRf] = true;
           });
           var videST = function(dS) {
             if (dS < debutISO || dS > finISO || dS >= aujST) return false;
-            if (affParDate[dS] || relST[dS] || feriesTous[dS] || cpOuvrables[dS] || sansSoldeMois[dS] || datesMal[dS] || ndEmp[dS]) return false;
+            if (affParDate[dS] || relST[dS] || rapST[dS] || feriesTous[dS] || cpOuvrables[dS] || sansSoldeMois[dS] || datesMal[dS] || ndEmp[dS]) return false;
             if (!dansFenetreEmploi(emp, dS)) return false;
             var iS = cgEmp ? cgEmp[dS] : null;
             return !(iS && iS.statut === "approuvee");
@@ -2872,11 +2913,13 @@
             if (dwST >= 1 && dwST <= 4 && videST(dsST)) {
               stSet[dsST] = true;
               var nxST = new Date(curST.getTime());
-              for (var kST = 0; kST < 3; kST++) {
+              // Un ferie (jeudi d'Ascension...) est saute sans arreter la suite, comme joursCpOuvrables
+              for (var kST = 0; kST < 6; kST++) {
                 nxST.setDate(nxST.getDate() + 1);
                 var dwN = nxST.getDay(), dsN = localISODate(nxST);
+                if (feriesTous[dsN]) continue;
                 if (dwN >= 1 && dwN <= 4) break;
-                if (dwN === 0 || feriesTous[dsN]) continue;
+                if (dwN === 0) continue;
                 if (videST(dsN)) stSet[dsN] = true; else break;
               }
             }
@@ -2900,15 +2943,21 @@
             if (dsJP > finISO) break;
             var couvert = dansFenetreEmploi(emp, dsJP);
             if (!couvert) {
-              // Pont entre deux contrats (fin vendredi, reprise lundi : renouvellement) = couvert
-              var avantC = false, apresC = false;
-              for (var jP = 1; jP <= 3; jP++) {
+              // Pont entre deux contrats (fin jeudi/vendredi, reprise lundi : renouvellement) =
+              // couvert. Le trou ne doit contenir QUE des vendredi / samedi / dimanche : un jour
+              // ouvre (lundi -> jeudi) sans contrat n'est jamais paye (fin ven 13/11, reprise jeu
+              // 19/11 : le lundi 16 n'est pas un pont ; audit 2026-12-17).
+              var pontOk = function(dX) { var wX = dX.getDay(); return wX === 5 || wX === 6 || wX === 0; };
+              var avantC = false, apresC = false, trouOuvre = !pontOk(curJP);
+              for (var jP = 1; jP <= 3 && !avantC; jP++) {
                 var dAv = new Date(curJP.getTime()); dAv.setDate(dAv.getDate() - jP);
-                var dAp = new Date(curJP.getTime()); dAp.setDate(dAp.getDate() + jP);
-                if (dansFenetreEmploi(emp, localISODate(dAv))) avantC = true;
-                if (dansFenetreEmploi(emp, localISODate(dAp))) apresC = true;
+                if (dansFenetreEmploi(emp, localISODate(dAv))) avantC = true; else if (!pontOk(dAv)) trouOuvre = true;
               }
-              couvert = avantC && apresC;
+              for (var jP2 = 1; jP2 <= 3 && !apresC; jP2++) {
+                var dAp = new Date(curJP.getTime()); dAp.setDate(dAp.getDate() + jP2);
+                if (dansFenetreEmploi(emp, localISODate(dAp))) apresC = true; else if (!pontOk(dAp)) trouOuvre = true;
+              }
+              couvert = avantC && apresC && !trouOuvre;
             }
             if (!couvert) moisEntier = false;
             if (couvert && curJP.getDay() !== 0 && !feriesSetP[dsJP]) ouvrablesEmploi += 1;
@@ -2932,10 +2981,16 @@
           }
         });
         if (sansFin) finContratMois = null;
+        // Salaire de fiche : un montant < 1 000 F (vide, illisible ou mal saisi) est SIGNALE dans
+        // le paquet (alerteSalaire) - jamais transmis en silence
+        var salaireP = parserMontantFiche(emp.salaire);
+        var alerteSalaire = null;
+        if (!(salaireP >= 1000)) alerteSalaire = (String(emp.salaire == null ? "" : emp.salaire).trim() === "" ? "Salaire de fiche absent" : "Salaire de fiche suspect : \"" + String(emp.salaire) + "\" lu " + salaireP + " F (< 1 000 F)");
         employes.push({
           nom: String(emp.nom || "").trim(), prenom: String(emp.prenom || "").trim(),
           code: emp.code || "",
-          salaireFiche: parseFloat(String(emp.salaire == null ? "" : emp.salaire).replace(/\s/g, "")) || 0,
+          salaireFiche: salaireP,
+          alerteSalaire: alerteSalaire, // null = OK ; texte = salaire < 1 000 F a verifier (Cortex-Paies)
           typeContrat: emp.typeContrat || "CDI",
           dateEmbauche: debutContratMois || (emp.dateEmbauche ? String(emp.dateEmbauche).substring(0, 10) : null),
           dateFinContrat: contratsMois.length ? finContratMois : (emp.dateFinContrat ? String(emp.dateFinContrat).substring(0, 10) : null),
@@ -2956,7 +3011,12 @@
           // Maladie en jours CALENDAIRES depuis les demandes approuvees ; null = aucune demande
           // (si joursMaladie planning > 0 sans demande, la conversion reste a faire a la main)
           joursMaladieCalendaires: aDemandeMaladie ? malCal : null,
+          // true = TOUS les arrets du mois sont la 1re absence de l'annee civile (100 %). Deux arrets
+          // DISTINCTS dans le mois : false (le 2e n'herite pas du 100 % du 1er) et
+          // joursMaladiePremiereAbsence donne les jours a maintenir a 100 % (le reste a 90 %).
+          // Un arret prolonge (demandes qui s'enchainent) = un seul arret.
           maladiePremiereAbsence: aDemandeMaladie ? premierArret : null,
+          joursMaladiePremiereAbsence: aDemandeMaladie ? joursMal100 : null,
           joursPayes: joursPayesAuto,
           demandesEnAttente: demAttente,
           demandesEnAttenteTypes: demAttenteTypes.join(", "),
@@ -3023,8 +3083,8 @@
         touche = true;
         var n = Object.assign({}, p);
         delete n.salaireAVenir;
-        var salN = parseFloat(String(sa.salaire == null ? "" : sa.salaire).replace(/\s/g, ""));
-        var salA = parseFloat(String(p.salaire == null ? "" : p.salaire).replace(/\s/g, "")) || 0;
+        var salN = parserMontantFiche(sa.salaire);
+        var salA = parserMontantFiche(p.salaire);
         if (salN > 0 && Math.round(salN) !== Math.round(salA)) {
           n.salaire = String(Math.round(salN));
           if (salA > 0) n.salairesHistorique = (Array.isArray(p.salairesHistorique) ? p.salairesHistorique : []).concat([{ salaire: Math.round(salA), au: String(sa.au).substring(0, 10) }]);
@@ -3057,6 +3117,19 @@
     function PaiesAutoPublisher(props) {
       var ctx = useAppData();
       var dernierPublie = React.useRef({}); // periode -> empreinte (hors "genere") publiee par CET onglet
+      // Releves d'heures et demandes de conge ne sont pas dans le contexte : un releve REFUSE ou
+      // une nouvelle demande ne declenchaient aucune republication (audit 2026-12-17). Relecture
+      // periodique toutes les 3 min tant que l'app est ouverte (onglet visible) ; la publication
+      // reste conditionnee a un changement reel du paquet (empreinte).
+      var tickState = useState(0), tickRelecture = tickState[0], setTickRelecture = tickState[1];
+      useEffect(function() {
+        if (!ctx.isAdmin) return;
+        var iv = setInterval(function() {
+          if (typeof document !== "undefined" && document.hidden) return;
+          setTickRelecture(function(t) { return t + 1; });
+        }, 180000);
+        return function() { clearInterval(iv); };
+      }, [ctx.isAdmin]);
       useEffect(function() {
         if (!ctx.isAdmin) return;
         if (props && (props.dataLoading || props.loadError)) return; // jamais sur un chargement partiel ou en echec
@@ -3118,7 +3191,7 @@
           });
         }, 5000);
         return function() { cancelled = true; clearTimeout(timer); };
-      }, [ctx.isAdmin, props && props.dataLoading, props && props.loadError, ctx.parametres, ctx.dbAffectations, ctx.dbChantiers, ctx.dbPaliers, ctx.dbSaisies, ctx.dbRelevesJourn, ctx.dbRapportsForage]);
+      }, [ctx.isAdmin, props && props.dataLoading, props && props.loadError, ctx.parametres, ctx.dbAffectations, ctx.dbChantiers, ctx.dbPaliers, ctx.dbSaisies, ctx.dbRelevesJourn, ctx.dbRapportsForage, tickRelecture]);
       return null;
     }
 
@@ -18492,10 +18565,13 @@
         // samedi, dimanche de la semaine de 4 jours) appartiennent a l'absence. Arret au premier
         // jour de travail normal (lundi -> jeudi : reprise, ou conge suivant compte pour lui-meme),
         // a tout jour d'activite au planning (vendredi travaille, maladie...) ou de sans solde.
+        // Un jour FERIE est saute sans arreter la suite (conge lundi -> mercredi avant un jeudi
+        // d'Ascension, reprise lundi : lun, mar, mer + ven, sam = 5 j ; audit 2026-12-17).
         var dW = new Date(dCo.getTime());
-        for (var iW = 0; iW < 3; iW++) {
+        for (var iW = 0; iW < 6; iW++) {
           dW.setDate(dW.getDate() + 1);
           var dowW = dW.getDay(), dsW = localISODate(dW);
+          if (feriesTous[dsW]) continue;
           if (dowW >= 1 && dowW <= 4) break;
           if (autreTous[dsW] || ssC[dsW]) break;
           compter(dsW);
@@ -18562,6 +18638,35 @@
       });
       return out;
     }
+    // ARRET MALADIE approuve : jours CALENDAIRES couverts, du premier jour a la veille de la
+    // reprise (sans reprise : nombre_jours jours calendaires, comme construirePaquetPaies).
+    // { personnel_id: { "AAAA-MM-JJ": true } }
+    function couvertureMaladie(demandes, personnel) {
+      var out = {}, pidByHash = {};
+      (personnel || []).forEach(function(p) {
+        if (!p || p.id == null) return;
+        if (p.code) pidByHash[String(hashCodePersonnel(p.code))] = p.id;
+        pidByHash[String(p.id)] = p.id;
+      });
+      (demandes || []).forEach(function(cg) {
+        if (!cg || cg.statut !== "approuvee" || String(cg.type_conge || "").toLowerCase().indexOf("maladie") < 0) return;
+        var pid = pidByHash[String(cg.demandeur_id)];
+        var deb = String(cg.date_debut || "").substring(0, 10);
+        var rep = String(cg.date_reprise || "").substring(0, 10);
+        if (pid == null || !/^\d{4}-\d{2}-\d{2}$/.test(deb)) return;
+        var hasRep = /^\d{4}-\d{2}-\d{2}$/.test(rep);
+        var nbM = hasRep ? 0 : Math.max(0, Math.round(parseFloat(cg.nombre_jours) || 0));
+        if (!out[pid]) out[pid] = {};
+        var dM = new Date(deb + "T00:00:00");
+        for (var gM = 0; gM < 400; gM++) {
+          var dsM = localISODate(dM);
+          if (hasRep ? dsM >= rep : gM >= nbM) break;
+          out[pid][dsM] = true;
+          dM.setDate(dM.getDate() + 1);
+        }
+      });
+      return out;
+    }
 
     // ── SOLDE DE CONGES PAYES : blocage au planning et a l'approbation (2026-12-16) ──
     // Cortex-Paies publie parametres "paies_soldes_cp" = { genere, salaries: { <code fiche> :
@@ -18612,6 +18717,10 @@
       // Vendredi / samedi non decomptes : arretent la suite du conge
       Object.keys(nonDec || {}).forEach(function(dN) { if (!conge[dN]) autre[dN] = true; });
       var ssE = couvertureSansSolde(demandes || [], personnel || [])[emp.id] || {};
+      // Arret maladie approuve (jours CALENDAIRES) : jamais conge paye, arrete la suite d'un conge
+      // - meme regle que le paquet de paie (construirePaquetPaies, audit 2026-12-17)
+      var malE = couvertureMaladie(demandes || [], personnel || [])[emp.id] || {};
+      ssE = Object.assign({}, ssE, malE);
       var avant = joursCpOuvrables(conge, autre, feries, depuis, finS, null, ssE);
       var nAvant = Object.keys(avant).length;
       var res = { solde: solde, arreteAu: arr, depuis: depuis, poses: nAvant, dispo: Math.round((solde - nAvant) * 100) / 100, nouveaux: [], suite: {}, feries: feries };
@@ -23753,6 +23862,15 @@
         return function() { annuleS = true; };
       }, []);
       var ssCouvrePe = React.useMemo(function() { return couvertureSansSolde(congesPe, personnel); }, [congesPe, personnel]);
+      // Decompte CP : sans solde + arret maladie approuve (jours calendaires) bloquent le conge
+      // paye et arretent sa suite - meme regle que le paquet de paie (audit 2026-12-17)
+      var bloqueCpPe = React.useMemo(function() {
+        var malP = couvertureMaladie(congesPe, personnel), outBl = {};
+        [ssCouvrePe, malP].forEach(function(src) {
+          Object.keys(src).forEach(function(kB) { outBl[kB] = Object.assign(outBl[kB] || {}, src[kB]); });
+        });
+        return outBl;
+      }, [ssCouvrePe, congesPe, personnel]);
       // Vendredis / samedis NON DECOMPTES (clic gomme) : { <code fiche> : { "AAAA-MM-JJ": 1 } }
       var ndPe = React.useMemo(function() { return lireCpNonDecomptes(ctx.parametres); }, [ctx.parametres]);
       var soldeCpParEmpPe = React.useMemo(function() {
@@ -23785,15 +23903,15 @@
         var empParIdM = {};
         (personnel || []).forEach(function(p) { if (p && p.id != null) empParIdM[String(p.id)] = p; });
         Object.keys(parEmpM).forEach(function(kE) {
-          outB[kE] = joursCpOuvrables(parEmpM[kE].c, parEmpM[kE].a, feriesM, debM, finM, null, ssCouvrePe[kE] || {});
+          outB[kE] = joursCpOuvrables(parEmpM[kE].c, parEmpM[kE].a, feriesM, debM, finM, null, bloqueCpPe[kE] || {});
           var ndE = nonDecomptesDe(ndPe, empParIdM[kE]);
           if (!Object.keys(ndE).length) { outM[kE] = outB[kE]; return; }
           var aN = Object.assign({}, parEmpM[kE].a);
           Object.keys(ndE).forEach(function(dN) { if (!parEmpM[kE].c[dN]) aN[dN] = true; });
-          outM[kE] = joursCpOuvrables(parEmpM[kE].c, aN, feriesM, debM, finM, null, ssCouvrePe[kE] || {});
+          outM[kE] = joursCpOuvrables(parEmpM[kE].c, aN, feriesM, debM, finM, null, bloqueCpPe[kE] || {});
         });
         return { avec: outM, brut: outB };
-      }, [affectations, ssCouvrePe, year, monthIdx, ndPe, personnel]);
+      }, [affectations, bloqueCpPe, year, monthIdx, ndPe, personnel]);
       var cpMoisPe = cpMoisDeuxPe.avec, cpMoisBrutPe = cpMoisDeuxPe.brut;
       function nonDecompteJourPe(empId, dateStr) {
         var empN = (personnel || []).find(function(p) { return p.id === empId; });
@@ -23939,7 +24057,7 @@
           });
           // Vendredi / samedi non decomptes : hors du sans solde aussi
           Object.keys(nonDecomptesDe(ndPe, emp)).forEach(function(dN) { if (!peints[dN]) autresE[dN] = true; });
-          var retenus = Object.keys(joursCpOuvrables(peints, autresE, feriesS, jours[0], "9999-12-31", null, ssCouvrePe[emp.id] || {})).sort();
+          var retenus = Object.keys(joursCpOuvrables(peints, autresE, feriesS, jours[0], "9999-12-31", null, bloqueCpPe[emp.id] || {})).sort();
           if (!retenus.length) {
             if (ctx.showToast) ctx.showToast(nomE + " : aucun jour ouvrable dans le trait (dimanche, ferie ou deja sans solde) - rien n'est pose", "info");
             return;
@@ -28109,7 +28227,7 @@
           employes.push({
             nom: String(emp.nom || "").trim(), prenom: String(emp.prenom || "").trim(),
             code: emp.code || "",
-            salaireFiche: parseFloat(String(emp.salaire == null ? "" : emp.salaire).replace(/\s/g, "")) || 0,
+            salaireFiche: parserMontantFiche(emp.salaire),
             typeContrat: emp.typeContrat || "CDI",
             dateEmbauche: emp.dateEmbauche ? String(emp.dateEmbauche).substring(0, 10) : null,
             dateFinContrat: emp.dateFinContrat ? String(emp.dateFinContrat).substring(0, 10) : null,
@@ -36406,8 +36524,10 @@
             fin.setDate(fin.getDate() - 1); // date_reprise = jour de RETOUR au travail
           }
           var target = parseInt(c.nombre_jours) || 0;
+          // 400 jours : un arret maladie long (6 mois et plus) doit etre peint jusqu'a la reprise
+          // (90 jours laissaient la fin de l'arret vide au planning ; audit 2026-12-17)
           var cur = new Date(deb); var safe = 0;
-          while (safe < 90) {
+          while (safe < 400) {
             if (fin !== null) { if (cur.getTime() > fin.getTime()) break; }
             else if (jours.length >= Math.max(1, target)) break;
             var dow = cur.getDay();
@@ -36442,7 +36562,8 @@
                 // On GARDE le chantier_id : si le conge est annule plus tard,
                 // cleanupCongeSync restaure la case "travail" sur son chantier
                 // (avant, chantier_id etait ecrase a null et l'info perdue).
-                if (ex.type_jour !== typeJour) await supabase.from("affectations").update({ type_jour: typeJour }).eq("id", ex.id);
+                // Un jour FERIE reste ferie (jamais conge / sans solde : audit 2026-12-17)
+                if (ex.type_jour !== typeJour && ex.type_jour !== "ferie") await supabase.from("affectations").update({ type_jour: typeJour }).eq("id", ex.id);
               } else {
                 toInsertAff.push({ personnel_id: p.id, date_affectation: d, type_jour: typeJour });
               }
