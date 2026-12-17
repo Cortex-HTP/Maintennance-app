@@ -2380,6 +2380,7 @@
       if (typeof v === "number") return isFinite(v) ? v : 0;
       var t = String(v).replace(/[\s\u00a0\u202f\u0027]/g, "").replace(/(F|XPF|CFP|FCFP)$/i, "");
       if (!t) return 0;
+      t = t.replace(/^(\d{1,3}(?:[.,]\d{3})+)[.,]\d{1,2}$/, "$1"); // "250.000,00" -> "250.000" (pas de centimes en XPF)
       if (/^\d{1,3}([.,]\d{3})+$/.test(t)) t = t.replace(/[.,]/g, "");
       else t = t.replace(/,/g, ".");
       var n = parseFloat(t);
@@ -2688,9 +2689,9 @@
           var dpa = String(a.dateAffectation).substring(0, 10);
           var tpa = a.typeJour || "travail";
           if (tpa === "maladie") malPeintsEmp.push(dpa);
-          else {
+          else if (tpa !== "ferie") { // ferie : ni une reprise du travail ni une presence (l'arret continue)
             presencesEmp[dpa] = true;
-            if (tpa !== "ferie") travailEmp[dpa] = true; // ferie : pas une reprise du travail
+            travailEmp[dpa] = true;
           }
         });
         malPeintsEmp.sort();
@@ -2722,6 +2723,7 @@
             if (presencesEmp[dsE] || relTravEmp[dsE]) break;
             if (plafondE !== null && dsE > plafondE) break;
             rn.finEtendue = dsE;
+            if (feriesTous[dsE]) x--; // un ferie ne consomme pas les 3 jours de prolongation
           }
           segsMal.push({ debut: rn.debut, fin: rn.finEtendue || rn.fin, reprise: null });
         });
@@ -3119,7 +3121,7 @@
       var dernierPublie = React.useRef({}); // periode -> empreinte (hors "genere") publiee par CET onglet
       // Releves d'heures et demandes de conge ne sont pas dans le contexte : un releve REFUSE ou
       // une nouvelle demande ne declenchaient aucune republication (audit 2026-12-17). Relecture
-      // periodique toutes les 3 min tant que l'app est ouverte (onglet visible) ; la publication
+      // periodique toutes les 10 min tant que l'app est ouverte (onglet visible) ; la publication
       // reste conditionnee a un changement reel du paquet (empreinte).
       var tickState = useState(0), tickRelecture = tickState[0], setTickRelecture = tickState[1];
       useEffect(function() {
@@ -3127,7 +3129,7 @@
         var iv = setInterval(function() {
           if (typeof document !== "undefined" && document.hidden) return;
           setTickRelecture(function(t) { return t + 1; });
-        }, 180000);
+        }, 600000); // 10 min : relecture complete (~0,4 Mo) - limite le trafic Supabase
         return function() { clearInterval(iv); };
       }, [ctx.isAdmin]);
       useEffect(function() {
