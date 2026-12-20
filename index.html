@@ -38933,6 +38933,9 @@
       // MIROIR EXACT de ajusterPeriode (APP Employes, api/_recap-validation.js) :
       // toute modification se fait des DEUX cotes.
       var PROLONG_MAX_VAL = 7;
+      // Arret ANTICIPE (2026-12-21, demande Tomy) : jusqu'a 20 j AVANT la cloture ; les jours
+      // retires passent dans le releve suivant (miroir de AVANCE_MAX_JOURS, APP Employes).
+      var AVANCE_MAX_VAL = 20;
       var plusJoursVal = function(iso, n) {
         var s = String(iso || "").substring(0, 10);
         var d = new Date(parseInt(s.substring(0, 4), 10), parseInt(s.substring(5, 7), 10) - 1, parseInt(s.substring(8, 10), 10));
@@ -38954,9 +38957,14 @@
           .filter(function(x) { return x.debut && x.fc; });
         var debut = p.debut, fin = p.fin;
         var borneDebut = plusJoursVal(p.debut, PROLONG_MAX_VAL - 1);
-        liste.forEach(function(x) { if (x.debut < p.debut && x.fc >= debut && x.fc <= borneDebut) debut = plusJoursVal(x.fc, 1); });
+        var planchDebut = plusJoursVal(p.debut, -(AVANCE_MAX_VAL + 1));
+        var veilleP = plusJoursVal(p.debut, -1);
+        // precedent prolonge OU arrete avant sa cloture -> ce releve repart du lendemain
+        liste.forEach(function(x) { if (x.debut < p.debut && x.fc !== veilleP && x.fc >= planchDebut && x.fc <= borneDebut) debut = plusJoursVal(x.fc, 1); });
         var borneFin = plusJoursVal(p.fin, PROLONG_MAX_VAL);
-        liste.forEach(function(x) { if (x.debut === debut && x.fc > p.fin && x.fc <= borneFin) fin = x.fc; });
+        var planchFin = plusJoursVal(p.fin, -AVANCE_MAX_VAL);
+        // date d'arrete de CE releve : prolongation ou arret anticipe (jamais avant son 1er jour)
+        liste.forEach(function(x) { if (x.debut === debut && x.fc !== p.fin && x.fc >= planchFin && x.fc >= debut && x.fc <= borneFin) fin = x.fc; });
         if (debut > fin) return null;
         var fmtP2 = function(s) { return s.substring(8, 10) + "/" + s.substring(5, 7) + "/" + s.substring(0, 4); };
         return { debut: debut, fin: fin, label: "Du " + fmtP2(debut) + " au " + fmtP2(fin), normaleDebut: p.debut, normaleFin: p.fin, finChoisie: fin !== p.fin ? fin : null };
@@ -39745,7 +39753,7 @@
                 if (lgArr.length) arrSugg = { fin: finFicheArr, nb: lgArr.length, metrage: (snapArr.totaux && snapArr.totaux.metrage) || 0 };
               }
             }
-            var arrVisible = arrModifiable && (prolongeJ > 0 || !!arrSugg || arreteOuvert === arrKey);
+            var arrVisible = arrModifiable && (prolongeJ !== 0 || !!arrSugg || arreteOuvert === arrKey);
             var arrEnCours = arreteBusy === arrKey;
             var blocArrete = arrVisible ? h("div", { style: { marginTop: 10, padding: "10px 12px", borderRadius: 8, border: "1px solid " + (prolongeJ ? "rgba(167,139,250,0.50)" : "rgba(129,140,248,0.30)"), background: prolongeJ ? "rgba(139,92,246,0.10)" : "rgba(99,102,241,0.07)", fontSize: 12.5 } },
               h("div", { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" } },
@@ -39756,14 +39764,16 @@
                   style: { background: "rgba(0,0,0,0.30)", border: "1px solid rgba(255,255,255,0.14)", borderRadius: 8, padding: "6px 10px", color: "#e5e7eb", fontSize: 12.5, fontFamily: "inherit", cursor: "pointer" } },
                   (function() {
                     var optsArr = [];
-                    for (var iA = 0; iA <= PROLONG_MAX_VAL; iA++) {
+                    // de 20 j avant la cloture (jamais avant le 1er jour du releve) a 7 j apres
+                    for (var iA = -AVANCE_MAX_VAL; iA <= PROLONG_MAX_VAL; iA++) {
                       var dA = plusJoursVal(per.normaleFin, iA);
-                      optsArr.push(h("option", { key: dA, value: dA }, fmtD(dA) + (iA === 0 ? "  -  cloture normale" : "  -  + " + iA + " j")));
+                      if (dA < per.debut) continue;
+                      optsArr.push(h("option", { key: dA, value: dA }, fmtD(dA) + (iA === 0 ? "  -  cloture normale" : (iA > 0 ? "  -  + " + iA + " j" : "  -  " + (-iA) + " j avant"))));
                     }
                     return optsArr;
                   })()),
                 arrEnCours ? h("span", { style: { color: "#a1a1aa" } }, "Enregistrement...") : null,
-                prolongeJ ? h("span", { style: pillStyle("rgba(139,92,246,0.16)", "rgba(167,139,250,0.50)", "#ddd6fe") }, "Prolonge de " + prolongeJ + " jour" + (prolongeJ > 1 ? "s" : "") + " (cloture normale : " + fmtD(per.normaleFin) + ")") : null,
+                prolongeJ ? h("span", { style: pillStyle("rgba(139,92,246,0.16)", "rgba(167,139,250,0.50)", "#ddd6fe") }, (prolongeJ > 0 ? "Prolonge de " + prolongeJ + " jour" + (prolongeJ > 1 ? "s" : "") : "Arrete " + (-prolongeJ) + " jour" + (prolongeJ < -1 ? "s" : "") + " avant la cloture") + " (cloture normale : " + fmtD(per.normaleFin) + ")") : null,
                 prolongeJ && !arrEnCours ? h("span", { onClick: function() { poserArrete(c, moisSel, per, null); },
                   style: { display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5, fontWeight: 700, color: "#a5b4fc", cursor: "pointer" } },
                   h(Icon, { name: "undo-2", size: 12, color: "#a5b4fc" }), "Revenir a la cloture normale") : null
@@ -39779,7 +39789,7 @@
             return h("div", { key: "vc-" + c.id, style: { border: "1px solid rgba(255,255,255,0.07)", borderRadius: 10, padding: "12px 14px", marginBottom: 8, background: "rgba(0,0,0,0.20)" } },
               h("div", { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" } },
                 h("strong", { style: { fontSize: 13.5, color: "#e5e7eb" } }, c.titre, chantierClientBadge(c)),
-                h("span", { style: { fontSize: 11, color: "#818cf8", fontWeight: 700, whiteSpace: "nowrap" } }, per.label + (finChantier ? " - facturation en fin de chantier" : " (cloture " + (c.jourCloture || 25) + (prolongeJ ? " + " + prolongeJ + " j" : "") + ")")),
+                h("span", { style: { fontSize: 11, color: "#818cf8", fontWeight: 700, whiteSpace: "nowrap" } }, per.label + (finChantier ? " - facturation en fin de chantier" : " (cloture " + (c.jourCloture || 25) + (prolongeJ > 0 ? " + " + prolongeJ + " j" : (prolongeJ < 0 ? " - " + (-prolongeJ) + " j" : "")) + ")")),
                 h("span", { style: { fontSize: 11.5, color: destOk ? "#a1a1aa" : "#fbbf24" } }, destAffiche),
                 h("span", { style: { fontSize: 12, color: "#a5b4fc", fontWeight: 700, marginLeft: "auto" } },
                   nbJours + " j - " + tot.metrage.toLocaleString("fr-FR") + " m - " + fmtHeuresMin(tot.heures) + (tot.attente ? " - " + fmtHeuresMin(tot.attente) + " facturables" : "") + ((parseInt(tot.journalier, 10) || 0) > 0 ? " - " + tot.journalier + " j att. journaliere" : "")),
