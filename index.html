@@ -10158,8 +10158,22 @@
           d.role || "to",
           d.scope_type || "global",
           String(d.scope_id == null ? "" : d.scope_id),
+          String(d.scope_client || "").trim().toUpperCase(),
           d.actif ? "1" : "0"
         ].join("|");
+      };
+      // Portee CLIENT (2026-12-24) : factures uniquement. Clients = valeurs
+      // distinctes de chantiers.client (tous les chantiers, pas seulement
+      // l'annee en cours) + celui deja choisi s'il n'existe plus.
+      var clientsConnus = function(keep) {
+        var out = [], vus = {};
+        (dbChantiers || []).concat([{ client: keep }]).forEach(function(c) {
+          var cl = String((c && c.client) || "").trim();
+          if (!cl || vus[cl.toUpperCase()]) return;
+          vus[cl.toUpperCase()] = true; out.push(cl);
+        });
+        out.sort(function(x, y) { return x.localeCompare(y, "fr", { sensitivity: "base" }); });
+        return out;
       };
       var groups = (function() {
         var byKey = {};
@@ -10172,6 +10186,7 @@
               role: d.role || "to",
               scope_type: d.scope_type || "global",
               scope_id: d.scope_id,
+              scope_client: d.scope_client || null,
               actif: !!d.actif,
               typeIds: {} // type_doc -> row id dans la DB
             };
@@ -10208,6 +10223,9 @@
             type_doc: typeKey,
             actif: group.actif
           };
+          // scope_client envoye seulement en portee Client (colonne absente
+          // tant que le SQL n'est pas passe : ne pas casser les autres ajouts)
+          if (group.scope_type === "client") payload.scope_client = group.scope_client || null;
           supabase.from("destinataires_emails").insert(payload).select().single().then(function(res) {
             if (res.error) { if (showToast) showToast("Erreur : " + res.error.message, "error"); return; }
             setList(list.concat(res.data));
@@ -10237,6 +10255,29 @@
         });
       };
 
+      // Passage en portee Client : seule la case Factures est gardee (les
+      // autres types n'ont pas de portee client). La ligne facture est
+      // ecrite D'ABORD : si la base refuse (SQL pas encore passe), rien
+      // n'est supprime.
+      var passerEnClient = function(group) {
+        var autres = Object.keys(group.typeIds).filter(function(k) { return k !== "facture"; });
+        if (autres.length && !confirm("La portee Client ne sert qu'aux factures : les autres cases cochees pour " + group.email + " seront retirees. Continuer ?")) return;
+        var portee = { scope_type: "client", scope_id: null, scope_client: null };
+        var idFact = group.typeIds.facture;
+        var ecrire = idFact
+          ? supabase.from("destinataires_emails").update(portee).eq("id", idFact)
+          : supabase.from("destinataires_emails").insert(Object.assign({ email: group.email, role: group.role, actif: group.actif, type_doc: "facture" }, portee));
+        ecrire.then(function(res) {
+          if (res.error) { if (showToast) showToast("Portee Client indisponible : " + res.error.message, "error"); loadAll(); return; }
+          var idsAutres = autres.map(function(k) { return group.typeIds[k]; });
+          if (!idsAutres.length) { loadAll(); return; }
+          supabase.from("destinataires_emails").delete().in("id", idsAutres).then(function(r2) {
+            if (r2.error && showToast) showToast("Erreur : " + r2.error.message, "error");
+            loadAll();
+          });
+        });
+      };
+
       var deleteGroup = function(group) {
         if (!confirm("Supprimer ce destinataire (" + group.email + ") de tous les types ?")) return;
         var ids = [];
@@ -10263,6 +10304,7 @@
             "1 ligne = 1 destinataire. Coche les types de soumissions qu'il doit recevoir. ",
             h("strong", null, "Scope Global"), " = toutes les soumissions du type coche. ",
             h("strong", null, "Scope Chantier"), " = uniquement le chantier choisi. ",
+            h("strong", null, "Scope Client"), " = factures de tous les chantiers du client (une selection Chantier reste prioritaire). ",
             h("strong", null, "TO"), " = principal, ",
             h("strong", null, "CC"), " = copie."
           )
@@ -10277,7 +10319,7 @@
                 h("th", { style: Object.assign({}, thStyle, { minWidth: largeurEmail, width: largeurEmail }) }, "Email"),
                 h("th", { style: Object.assign({}, thStyle, { width: 120, minWidth: 120 }) }, "Role"),
                 h("th", { style: Object.assign({}, thStyle, { width: 110, minWidth: 110 }) }, "Scope"),
-                h("th", { style: Object.assign({}, thStyle, { width: 170, minWidth: 170 }) }, "Chantier"),
+                h("th", { style: Object.assign({}, thStyle, { width: 170, minWidth: 170 }) }, "Chantier / client"),
                 h("th", { style: Object.assign({}, thStyle, { width: 70, minWidth: 70 }) }, "Actif"),
                 DOC_TYPES.map(function(t) {
                   return h("th", { key: t.key, style: Object.assign({}, thStyle, { textAlign: "center", width: 90, minWidth: 84 }), title: t.label },
@@ -10293,6 +10335,7 @@
             h("tbody", null,
               groups.map(function(g) {
                 var isChantier = g.scope_type === "chantier";
+                var isClient = g.scope_type === "client";
                 return h("tr", { key: g.key },
                   // Email
                   h("td", { style: tdStyle },
@@ -10323,17 +10366,30 @@
                   ),
                   // Scope
                   h("td", { style: tdStyle },
-                    h("select", { style: inputSm, value: g.scope_type || "global", onChange: function(e) { var v = e.target.value; updateGroup(g, v === "global" ? { scope_type: "global", scope_id: null } : { scope_type: "chantier" }); } },
+                    h("select", { style: inputSm, value: g.scope_type || "global", onChange: function(e) {
+                      var v = e.target.value;
+                      if (v === (g.scope_type || "global")) return;
+                      if (v === "client") { passerEnClient(g); return; }
+                      var patch = v === "global" ? { scope_type: "global", scope_id: null } : { scope_type: "chantier" };
+                      if (isClient) { patch.scope_client = null; patch.scope_id = null; }
+                      updateGroup(g, patch);
+                    } },
                       h("option", { value: "global" }, "Global"),
-                      h("option", { value: "chantier" }, "Chantier")
+                      h("option", { value: "chantier" }, "Chantier"),
+                      h("option", { value: "client" }, "Client")
                     )
                   ),
-                  // Chantier (si scope = chantier)
+                  // Chantier (scope = chantier) ou client (scope = client)
                   h("td", { style: tdStyle },
                     isChantier
                       ? h("select", { style: inputSm, value: g.scope_id || "", onChange: function(e) { updateGroup(g, { scope_id: parseInt(e.target.value) || null }); } },
                           h("option", { value: "" }, "-- Choisir --"),
                           chantiersAnneeCourante(dbChantiers, g.scope_id).map(function(c) { return h("option", { key: c.id, value: c.id }, chantierOptionLabel(c)); })
+                        )
+                      : isClient
+                      ? h("select", { style: Object.assign({}, inputSm, g.scope_client ? {} : { borderColor: "rgba(245,158,11,0.6)" }), value: g.scope_client || "", title: g.scope_client ? "" : "Choisis le client : sans client, cette ligne n'est jamais utilisee", onChange: function(e) { updateGroup(g, { scope_client: e.target.value || null }); } },
+                          h("option", { value: "" }, "-- Choisir le client --"),
+                          clientsConnus(g.scope_client).map(function(cl) { return h("option", { key: cl, value: cl }, cl); })
                         )
                       : h("span", { style: { color: "#71717a", fontStyle: "italic", fontSize: 11 } }, "N/A")
                   ),
@@ -10347,8 +10403,11 @@
                   DOC_TYPES.map(function(t) {
                     var coche = !!g.typeIds[t.key];
                     var isSignataire = g.role === "signataire";
-                    var disabled = isSignataire && t.key !== "rapport_forage" && t.key !== "releve_mensuel" && t.key !== "facture";
-                    var tooltip = disabled
+                    var horsClient = isClient && t.key !== "facture";
+                    var disabled = horsClient || (isSignataire && t.key !== "rapport_forage" && t.key !== "releve_mensuel" && t.key !== "facture");
+                    var tooltip = horsClient
+                      ? "La portee Client ne sert qu'aux factures. Pour ce type de document, utilise une ligne Global ou Chantier."
+                      : disabled
                       ? "Le role 'Signataire' est reserve aux documents client : rapports de forage, releves mensuels et factures. Pour ce type de document, utilise une ligne TO ou CC."
                       : t.label;
                     return h("td", { key: t.key, style: Object.assign({}, tdStyle, { textAlign: "center" }) },
