@@ -267,7 +267,7 @@
     //   "mes-demandes"      -> releve d'heures / conge / demande d'intervention depuis l'admin
     //   "fiche:<code>"      -> fiche Personnel au nom de laquelle partent ces demandes
     //   "taches-perso"      -> Taches : ne voit que les siennes (pour lui ou creees par lui), rien du bureau
-    var PAGES_CHIFFRES = ["prix-vente", "primes", "financement", "emprunts", "personnel", "facturation-ext"];
+    var PAGES_CHIFFRES = ["prix-vente", "primes", "financement", "emprunts", "personnel", "facturation-ext", "paies-ext"];
     function droitsCompte(pages) {
       var p = Array.isArray(pages) ? pages : [];
       var lecture = {}, fiche = null;
@@ -28810,11 +28810,13 @@
         { key: "primes", label: "Primes", icon: "trophy" },
         { key: "financement", label: "Financement", icon: "wallet" },
         { key: "emprunts", label: "Emprunts", icon: "landmark" },
-        // Passerelles Cortex (Facturation, Stock) : contrairement aux autres pages,
-        // elles ne sont JAMAIS accordees d'office aux admins — seul le compte coche
-        // ici voit le lien dans la sidebar (demande Tomy 2026-09-22, etendu au Stock).
+        // Passerelles Cortex (Facturation, Stock, Paies) : contrairement aux autres
+        // pages, elles ne sont JAMAIS accordees d'office aux admins — seul le compte
+        // coche ici voit le lien dans la sidebar (demande Tomy 2026-09-22, etendu au
+        // Stock, puis aux Paies le 2026-12-28).
         { key: "facturation-ext", label: "Facturation (Cortex)", icon: "receipt" },
         { key: "stock-ext", label: "Stock (Cortex)", icon: "boxes" },
+        { key: "paies-ext", label: "Paies (Cortex)", icon: "banknote" },
         { key: "personnel", label: "Personnel", icon: "user-round" },
         { key: "stats-mecaniciens", label: "Mecaniciens", icon: "wrench" },
         { key: "coffre-rh", label: "Coffre-fort RH", icon: "folder-lock" },
@@ -28865,12 +28867,37 @@
         setEditing(Object.assign({}, u, { pagesAutorisees: (u.pagesAutorisees || []).slice() }));
         setShowModal(true);
       };
+      // ACCES AUX SALAIRES (Cortex-Paies, 2026-12-28) : la case « Paies (Cortex) »
+      // affiche le lien ET donne/retire l'acces aux donnees de paie (table
+      // paies_autorises, RLS des tables paies_*). Passe par la RPC
+      // paies_autoriser, reservee aux comptes DEJA autorises pour la paie
+      // (defense en profondeur, en plus du verrou app_users du 2026-12-28 :
+      // seul un Administrateur modifie les comptes - sql_verrou_app_users.sql).
+      var aPaies = function(u) { return !!u && (u.pagesAutorisees || []).indexOf("paies-ext") >= 0 && (u.statut || "Actif") === "Actif"; };
+      var appelPaies = function(email, oui) {
+        return supabase.rpc("paies_autoriser", { p_email: String(email || "").trim(), p_oui: oui }).then(function(r) {
+          if (r.error) {
+            alert("Le lien Paies est enregistre, mais l'acces aux salaires n'a pas ete " + (oui ? "donne" : "retire") + " pour " + email + " :\n\n" + r.error.message +
+              "\n\nSeul un compte deja autorise pour la paie peut donner ou retirer cet acces.");
+            return;
+          }
+          auditLog(oui ? "paies_acces_donne" : "paies_acces_retire", { actor: ctxAu.userEmail, role: "admin", targetType: "user", targetId: email, details: {} });
+        });
+      };
+      var synchroPaies = function(avant, apres) {
+        var etaitEmail = avant ? String(avant.email || "").trim().toLowerCase() : "";
+        var estEmail = String(apres.email || "").trim().toLowerCase();
+        if (aPaies(avant) && (!aPaies(apres) || etaitEmail !== estEmail)) appelPaies(etaitEmail, false);
+        if (aPaies(apres) && (!aPaies(avant) || etaitEmail !== estEmail)) appelPaies(estEmail, true);
+      };
       var saveUser = function(f) {
         var dbData = appUserToDb(f);
         if (f.id) {
+          var avantPaies = users.find(function(u) { return u.id === f.id; }) || null;
           supabase.from("app_users").update(dbData).eq("id", f.id).select().single().then(function(res) {
             if (res.error) { alert("Erreur sauvegarde utilisateur: " + res.error.message); return; }
             setUsers(users.map(function(u) { return u.id === f.id ? appUserFromDb(res.data) : u; }));
+            synchroPaies(avantPaies, appUserFromDb(res.data));
             // Auto-logout : invalide la session du user pour qu'il re-charge ses droits a la prochaine connexion
             if (f.email) {
               supabase.auth.getSession().then(function(sess) {
@@ -28915,6 +28942,7 @@
               return;
             }
             setUsers(users.concat(appUserFromDb(res.data)));
+            synchroPaies(null, appUserFromDb(res.data));
           });
         }
         setShowModal(false); setEditing(null);
@@ -28924,6 +28952,7 @@
         supabase.from("app_users").delete().eq("id", id).then(function(res) {
           if (res.error) { alert("Erreur suppression utilisateur: " + res.error.message); return; }
           setUsers(users.filter(function(u) { return u.id !== id; }));
+          if (aPaies(target)) appelPaies(target.email, false);
           if (target) auditLog("delete_user", { actor: ctxAu.userEmail, role: "admin", targetType: "user", targetId: target.email, details: { user_nom: target.nom, user_role: target.role } });
         });
         setToDelete(null);
@@ -29106,6 +29135,7 @@
         // "Tout cocher" preserve l'etat actuel des passerelles Cortex
         if ((editing.pagesAutorisees || []).indexOf("facturation-ext") >= 0) all.push("facturation-ext");
         if ((editing.pagesAutorisees || []).indexOf("stock-ext") >= 0) all.push("stock-ext");
+        if ((editing.pagesAutorisees || []).indexOf("paies-ext") >= 0) all.push("paies-ext");
         // ... et de l'envoi validation client
         if ((editing.pagesAutorisees || []).indexOf("envoi-validation-client") >= 0) all.push("envoi-validation-client");
         if ((editing.pagesAutorisees || []).indexOf("envoi-rapport-client") >= 0) all.push("envoi-rapport-client");
@@ -47296,7 +47326,7 @@
             h("div", { style: { padding: 12, borderRadius: 14, background: "rgba(10,12,22,.32)", border: "1px solid rgba(255,255,255,.07)", fontSize: 12, color: "#969db1", lineHeight: 1.5 } }, h("b", { style: { display: "block", color: "#f5f4f0", marginBottom: 4 } }, "Lecture seule"), "L'app n'envoie, ne supprime et ne modifie aucun email ; rien n'est copié dans la base."))));
     }
 
-    function Sidebar({ currentPage, onNavigate, userEmail, onLogout, isAdmin, isSecretaire, pendingCount, soumissionsPending, rapportsModifPending, piecesPending, demandesFinPending, empruntsFinProche, alertesSaisiesPending, achatsPrevisionnelsPending, rhSignaturesPending, comptaPending, facturationPending, facturationAllowed, stockAllowed, ticketsPending, tachesPending, allowedPages, isMobile, isOpen, onClose, pagesLecture, modeEquipements, mesDemandes, onDemande }) {
+    function Sidebar({ currentPage, onNavigate, userEmail, onLogout, isAdmin, isSecretaire, pendingCount, soumissionsPending, rapportsModifPending, piecesPending, demandesFinPending, empruntsFinProche, alertesSaisiesPending, achatsPrevisionnelsPending, rhSignaturesPending, comptaPending, facturationPending, facturationAllowed, stockAllowed, paiesAllowed, ticketsPending, tachesPending, allowedPages, isMobile, isOpen, onClose, pagesLecture, modeEquipements, mesDemandes, onDemande }) {
       const sections = [
         { name: "Ma journee", pages: [
           { key: "mon-tableau", label: "Mon tableau de bord", lucide: "layout-dashboard" },
@@ -47391,7 +47421,7 @@
         if (p.demande) { if (onDemande) onDemande(p.demande); if (isMobile && onClose) onClose(); return; }
         navigateThenClose(p.key);
       };
-      var pageVisibleMenu = function(p) { if (p.key === "facturation-ext") return facturationAllowed === true; if (p.key === "stock-ext") return stockAllowed === true; if (p.key === "paies-ext") return isAdmin === true; if (p.adminOnly && !isAdmin) return false; if (p.key === "administration") return true; if (p.key === "coffre-rh") return true; if (p.key === "taches" || p.key === "mon-tableau" || p.demande) return true; if (!isAdmin && allowedPages && allowedPages.indexOf(p.key) < 0) return false; return true; };
+      var pageVisibleMenu = function(p) { if (p.key === "facturation-ext") return facturationAllowed === true; if (p.key === "stock-ext") return stockAllowed === true; if (p.key === "paies-ext") return paiesAllowed === true; if (p.adminOnly && !isAdmin) return false; if (p.key === "administration") return true; if (p.key === "coffre-rh") return true; if (p.key === "taches" || p.key === "mon-tableau" || p.demande) return true; if (!isAdmin && allowedPages && allowedPages.indexOf(p.key) < 0) return false; return true; };
       return h("div", { style: sidebarStyle },
         h("div", { style: { padding: reduit ? "16px 8px 6px" : "20px 16px" } },
           h("div", { style: { display: "flex", alignItems: "center", gap: reduit ? 10 : 12, flexDirection: reduit ? "column" : "row" } },
@@ -52026,6 +52056,9 @@
       var facturationAllowed = voirChiffres && !!(currentAppUser && (currentAppUser.pagesAutorisees || []).indexOf("facturation-ext") >= 0);
       // Passerelle Stock (Cortex) : meme doctrine que la Facturation.
       var stockAllowed = !!(currentAppUser && (currentAppUser.pagesAutorisees || []).indexOf("stock-ext") >= 0);
+      // Passerelle Paies (Cortex) : meme doctrine (coche par compte, jamais
+      // d'office) + chiffres visibles (salaires). Avant : tout admin la voyait.
+      var paiesAllowed = voirChiffres && !!(currentAppUser && (currentAppUser.pagesAutorisees || []).indexOf("paies-ext") >= 0);
 
       // Update derniere_connexion on login
       useEffect(function() {
@@ -52695,7 +52728,7 @@
         h("div", { style: { display: "flex", height: bpInfo.isMobile ? "auto" : "100dvh", minHeight: "100dvh", overflow: bpInfo.isMobile ? "visible" : "hidden", background: "transparent", fontFamily: "'Inter', system-ui, -apple-system, sans-serif", position: "relative", zIndex: 1 } },
           // Overlay derriere le drawer mobile (clic ferme)
           bpInfo.isMobile && sidebarOpen ? h("div", { onClick: function() { setSidebarOpen(false); }, style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", backdropFilter: "blur(4px)", zIndex: 998 } }) : null,
-          h(Sidebar, { currentPage, onNavigate: navigate, userEmail: session.user && session.user.email, onLogout: logout, isAdmin, isSecretaire, pendingCount: pendingValidations.filter(function(p) { return p.entity !== "tache" || estValideurSuppr; }).length, soumissionsPending: soumissionsPendingCount, rapportsModifPending: (dbRapportsForage || []).filter(function(r) { return r.statut === "demande_modification"; }).length, piecesPending: piecesPendingCount, demandesFinPending: (function() { var u = session.user && session.user.email; return (dbDemandesFin || []).filter(function(d) { return (isAdmin || d.demandeurEmail === u) && (d.statut === "soumise" || (d.statut === "info_demandee" && (isAdmin || d.demandeurEmail === u))); }).length; }()), empruntsFinProche: countEmpruntsFinProche(dbEmprunts), alertesSaisiesPending: (alertesSaisies && alertesSaisies.count) || 0, achatsPrevisionnelsPending: achatsPrevisionnelsPending, rhSignaturesPending: rhSignaturesPending, comptaPending: comptaPending, facturationPending: facturationPending, facturationAllowed: facturationAllowed, stockAllowed: stockAllowed, ticketsPending: ticketsPending, tachesPending: tachesPendingCount, allowedPages: allowedPages, isMobile: bpInfo.isMobile, isOpen: sidebarOpen, onClose: function() { setSidebarOpen(false); }, pagesLecture: pagesLecture, modeEquipements: modeEquipements, mesDemandes: mesDemandes, onDemande: function(t) { setDemandeOuverte(t); } }),
+          h(Sidebar, { currentPage, onNavigate: navigate, userEmail: session.user && session.user.email, onLogout: logout, isAdmin, isSecretaire, pendingCount: pendingValidations.filter(function(p) { return p.entity !== "tache" || estValideurSuppr; }).length, soumissionsPending: soumissionsPendingCount, rapportsModifPending: (dbRapportsForage || []).filter(function(r) { return r.statut === "demande_modification"; }).length, piecesPending: piecesPendingCount, demandesFinPending: (function() { var u = session.user && session.user.email; return (dbDemandesFin || []).filter(function(d) { return (isAdmin || d.demandeurEmail === u) && (d.statut === "soumise" || (d.statut === "info_demandee" && (isAdmin || d.demandeurEmail === u))); }).length; }()), empruntsFinProche: countEmpruntsFinProche(dbEmprunts), alertesSaisiesPending: (alertesSaisies && alertesSaisies.count) || 0, achatsPrevisionnelsPending: achatsPrevisionnelsPending, rhSignaturesPending: rhSignaturesPending, comptaPending: comptaPending, facturationPending: facturationPending, facturationAllowed: facturationAllowed, stockAllowed: stockAllowed, paiesAllowed: paiesAllowed, ticketsPending: ticketsPending, tachesPending: tachesPendingCount, allowedPages: allowedPages, isMobile: bpInfo.isMobile, isOpen: sidebarOpen, onClose: function() { setSidebarOpen(false); }, pagesLecture: pagesLecture, modeEquipements: modeEquipements, mesDemandes: mesDemandes, onDemande: function(t) { setDemandeOuverte(t); } }),
           h("div", { ref: mainScrollRef, style: { flex: 1, padding: mainPadding, overflowY: bpInfo.isMobile ? "visible" : "auto", maxHeight: bpInfo.isMobile ? "none" : "100dvh", position: "relative", width: "100%", minWidth: 0 } },
             // Bouton hamburger sur mobile (en haut a gauche, fixed)
             bpInfo.isMobile ? h("button", { onClick: function() { setSidebarOpen(true); }, "aria-label": "Ouvrir le menu", style: { position: "fixed", top: "calc(12px + env(safe-area-inset-top))", left: "calc(12px + env(safe-area-inset-left))", width: 40, height: 40, padding: 0, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(36, 40, 60, 0.85)", backdropFilter: "blur(12px)", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 10, color: "#fafafa", cursor: "pointer", zIndex: 997, boxShadow: "0 4px 12px rgba(0,0,0,0.4)" } }, h(Icon, { name: "menu", size: 20, color: "#fafafa" })) : null,
