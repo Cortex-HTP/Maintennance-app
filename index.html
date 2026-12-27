@@ -2790,6 +2790,18 @@
             else congeTous[dA] = true;
           } else if (tA !== "ferie") autreTous[dA] = true; // travail, maladie, chomage... : la semaine n'est pas un conge complet
         });
+        // Conges APPROUVES en demande que le Planning affiche en « C » sans report en base :
+        // comptes comme le Planning les montre (case vide ou chantier ; evenement peint prioritaire)
+        var typeAffEmp = {};
+        affectations.forEach(function(a) {
+          if (a.personnelId !== emp.id || !a.dateAffectation) return;
+          var dT = String(a.dateAffectation).substring(0, 10), tT = a.typeJour || "travail";
+          if (!typeAffEmp[dT] || typeAffEmp[dT] === "travail") typeAffEmp[dT] = tT;
+        });
+        ajouterCongesDemandesAffiches(cgTypes, typeAffEmp, feriesTous, congeTous, autreTous).forEach(function(dX) {
+          // case chantier affichee « C » : plus un jour de travail
+          if (typeAffEmp[dX] === "travail" && dX >= debutISO && dX <= finISO && dansFenetreEmploi(emp, dX)) compte.travail = Math.max(0, compte.travail - 1);
+        });
         // Vendredi / samedi NON DECOMPTES (retires au Planning, clic gomme) : comme un jour
         // d'activite, ils arretent la suite du conge et sortent du sans solde
         var ndEmp = nonDecomptesDe(deps.cpNonDecomptes, emp);
@@ -18643,6 +18655,29 @@
       });
       return out;
     }
+    // ── CONGES APPROUVES EN DEMANDE NON REPORTES AU PLANNING (Tomy 2026-12-28) ── le Planning
+    // les AFFICHE en « C » (case vide ou case chantier ; un evenement peint - maladie, ferie,
+    // chomage, panne... - garde la case). La paie et le soulignement vendredi / samedi les
+    // comptent donc exactement comme un conge peint (TAUATITI 12/2026 : 21 -> 31/12 affiches
+    // mais absents de la paie). Maladie et sans solde : traites a part, jamais conge paye.
+    // cgEmp : buildCongesParEmploye(...)[emp.id] ; typeParDate : { date: typeJour } du salarie.
+    // Complete congeTous / autreTous et retourne les dates ajoutees.
+    function ajouterCongesDemandesAffiches(cgEmp, typeParDate, feries, congeTous, autreTous) {
+      var ajout = [];
+      Object.keys(cgEmp || {}).forEach(function(dD) {
+        var iD = cgEmp[dD];
+        if (!iD || iD.statut !== "approuvee") return;
+        var tD = String(iD.type || "").toLowerCase();
+        if (tD.indexOf("maladie") >= 0 || tD.indexOf("sans") >= 0) return;
+        var tAff = typeParDate ? typeParDate[dD] : null;
+        if (tAff && tAff !== "travail") return;
+        if ((feries && feries[dD]) || congeTous[dD]) return;
+        congeTous[dD] = true;
+        delete autreTous[dD];
+        ajout.push(dD);
+      });
+      return ajout;
+    }
     // ── VENDREDI / SAMEDI NON DECOMPTES (Tomy 2026-12-17) ── quand le conge n'est pas du ressort
     // du gars (chantier arrete, conge impose...), le bureau retire au Planning (clic gomme) le
     // vendredi + samedi d'un week-end souligne : ni conge paye, ni sans solde (solde, paie, APP
@@ -23963,9 +23998,19 @@
           var kA = String(a.personnelId);
           if (!parEmpM[kA]) parEmpM[kA] = { c: {}, a: {} };
           if (tA === "conge") parEmpM[kA].c[dA] = true; else parEmpM[kA].a[dA] = true;
+          if (!parEmpM[kA].t) parEmpM[kA].t = {};
+          if (!parEmpM[kA].t[dA] || parEmpM[kA].t[dA] === "travail") parEmpM[kA].t[dA] = tA;
         });
         var empParIdM = {};
         (personnel || []).forEach(function(p) { if (p && p.id != null) empParIdM[String(p.id)] = p; });
+        // Conges approuves en demande affiches « C » sans report en base : comptes et soulignes
+        // comme un conge peint (meme regle que la paie, ajouterCongesDemandesAffiches)
+        Object.keys(congesParEmpPe || {}).forEach(function(kD) {
+          var kE = String(kD);
+          if (!empParIdM[kE]) return;
+          if (!parEmpM[kE]) parEmpM[kE] = { c: {}, a: {}, t: {} };
+          ajouterCongesDemandesAffiches(congesParEmpPe[kD], parEmpM[kE].t || {}, feriesM, parEmpM[kE].c, parEmpM[kE].a);
+        });
         Object.keys(parEmpM).forEach(function(kE) {
           outB[kE] = joursCpOuvrables(parEmpM[kE].c, parEmpM[kE].a, feriesM, debM, finM, null, bloqueCpPe[kE] || {});
           var ndE = nonDecomptesDe(ndPe, empParIdM[kE]);
@@ -23975,7 +24020,7 @@
           outM[kE] = joursCpOuvrables(parEmpM[kE].c, aN, feriesM, debM, finM, null, bloqueCpPe[kE] || {});
         });
         return { avec: outM, brut: outB };
-      }, [affectations, bloqueCpPe, year, monthIdx, ndPe, personnel]);
+      }, [affectations, bloqueCpPe, year, monthIdx, ndPe, personnel, congesPe]);
       var cpMoisPe = cpMoisDeuxPe.avec, cpMoisBrutPe = cpMoisDeuxPe.brut;
       function nonDecompteJourPe(empId, dateStr) {
         var empN = (personnel || []).find(function(p) { return p.id === empId; });
