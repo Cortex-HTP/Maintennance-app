@@ -2442,6 +2442,36 @@
           .sort(function(a, b) { return (a.id || 0) - (b.id || 0); })[0];
         respByGroup[k] = resp ? resp.personnel_id : null;
       });
+      // Responsable de CHAQUE machine / jour sur TOUTES les lignes recues (pas seulement la
+      // fenetre) + postes travailles de chacun, dates triees : servent a la prime de
+      // responsabilite pendant les conges (joursRespConge, regle du gerant 2026-12-28).
+      var groupsAll = {};
+      relevesHeures.forEach(function(r) {
+        var k = String(r.date_releve || "").substring(0, 10) + "|" + String(r.sondeuse_code || "").toUpperCase().trim();
+        if (!groupsAll[k]) groupsAll[k] = [];
+        groupsAll[k].push(r);
+      });
+      var respAll = {};
+      Object.keys(groupsAll).forEach(function(k) {
+        if (respByGroup[k] !== undefined) { respAll[k] = respByGroup[k]; return; }
+        var rap = rapByGroup[k];
+        if (rap && rap.personnel_id != null) { respAll[k] = rap.personnel_id; return; }
+        var rows = groupsAll[k];
+        var resp = rows.find(function(r) { var f = String(r.fonction || "").toLowerCase(); return f.indexOf("sondeur") >= 0 && f.indexOf("aide") < 0; });
+        if (!resp) resp = rows.filter(function(r) { return String(r.fonction || "").toLowerCase().indexOf("aide") < 0; })
+          .sort(function(a, b) { return (a.id || 0) - (b.id || 0); })[0];
+        respAll[k] = resp ? resp.personnel_id : null;
+      });
+      var postesParPid = {};
+      relevesHeures.forEach(function(r) {
+        if (r.personnel_id == null || estAbsenceReleve(r) || !((parseInt(r.total_minutes) || 0) > 0)) return;
+        var dP = String(r.date_releve || "").substring(0, 10);
+        var sP = String(r.sondeuse_code || "").toUpperCase().trim();
+        var kP = dP + "|" + sP;
+        if (!postesParPid[r.personnel_id]) postesParPid[r.personnel_id] = [];
+        postesParPid[r.personnel_id].push({ d: dP, s: sP, sondeur: respAll[kP] != null && respAll[kP] === r.personnel_id });
+      });
+      Object.keys(postesParPid).forEach(function(pid) { postesParPid[pid].sort(function(a, b) { return a.d < b.d ? -1 : (a.d > b.d ? 1 : (a.sondeur ? 1 : -1)); }); });
       // Heures supplementaires : agregation par SEMAINE CIVILE (lundi-dimanche) sur TOUTES les
       // lignes recues (pas seulement la fenetre), une semaine etant rattachee au mois de paie
       // qui contient son DIMANCHE. Regle legale NC (Lp. 221-4, 39 h/semaine) : de la 40e a la
@@ -2546,7 +2576,26 @@
         if (agg[pid].relevesEnAttente === undefined) agg[pid].relevesEnAttente = 0;
         if (agg[pid].relevesRefuses === undefined) agg[pid].relevesRefuses = 0;
       });
+      // Non enumerables : n'entrent dans aucun Object.keys(agg) (agregats par salarie)
+      Object.defineProperty(agg, "_respParGroupe", { value: respAll, enumerable: false });
+      Object.defineProperty(agg, "_postesParPid", { value: postesParPid, enumerable: false });
       return agg;
+    }
+    // Prime de responsabilite pendant les CONGES (regle du gerant 2026-12-28) : un jour de conge
+    // decompte ouvre droit a la prime si le DERNIER poste travaille avant ce jour etait un poste
+    // de sondeur (responsable de la machine), SAUF si un autre salarie est sondeur sur cette
+    // meme machine ce jour-la (remplacant : c'est lui qui touche la prime).
+    function joursResponsabiliteConges(postes, datesConge, respParGroupe, pid) {
+      var n = 0;
+      (datesConge || []).forEach(function(dC) {
+        var dern = null;
+        (postes || []).forEach(function(p) { if (p.d < dC) dern = p; }); // postes tries par date
+        if (!dern || !dern.sondeur) return;
+        var respJour = respParGroupe ? respParGroupe[dC + "|" + dern.s] : null;
+        if (respJour != null && String(respJour) !== String(pid)) return;
+        n += 1;
+      });
+      return n;
     }
     // Email de paie refuse (meme regle que le serveur api/paie-envoi.js) : boite de MACHINE,
     // adresse de service (contact@, compta@...) ou adresse portee par plusieurs fiches
@@ -2879,6 +2928,11 @@
         // releves_heures.personnel_id = hashCodePersonnel(code fiche) (meme convention que les
         // demandes de conge / l'app Employes), PAS l'id numerique de la fiche admin.
         var tsEmp = ts[hashCodePersonnel(emp.code || ("u" + emp.id))] || ts[emp.id] || null;
+        // Prime de responsabilite pendant les conges decomptes (dernier poste = sondeur, pas remplace)
+        var pidHash = hashCodePersonnel(emp.code || ("u" + emp.id));
+        var postesTs = ts._postesParPid || {};
+        var pidResp = postesTs[pidHash] ? pidHash : (postesTs[emp.id] ? emp.id : null);
+        var joursRespConges = pidResp == null ? 0 : joursResponsabiliteConges(postesTs[pidResp], Object.keys(cpOuvrables).sort(), ts._respParGroupe, pidResp);
         // Demandes d'absence ENCORE EN ATTENTE qui chevauchent la fenetre : elles ne paient rien
         // tant qu'elles ne sont pas approuvees - la cloture doit les montrer avant validation.
         var demAttente = 0, demAttenteTypes = [];
@@ -3053,6 +3107,8 @@
           maladiePremiereAbsence: aDemandeMaladie ? premierArret : null,
           joursMaladiePremiereAbsence: aDemandeMaladie ? joursMal100 : null,
           joursPayes: joursPayesAuto,
+          // Jours de conge payes de la prime de responsabilite (Cortex : postes sondeur + ces jours)
+          joursResponsabiliteConges: joursRespConges,
           demandesEnAttente: demAttente,
           demandesEnAttenteTypes: demAttenteTypes.join(", "),
           // Variables du releve d'heures numerique (null = aucun releve sur la fenetre)
