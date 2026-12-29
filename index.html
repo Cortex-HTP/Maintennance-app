@@ -24410,6 +24410,70 @@
           dj.totalH += hJ;
         });
       })();
+      // ── Heures SUP des releves d'heures (bulle sur le jour ou la semaine depasse 39 h) ──
+      // Meme regle que la paie (aggregerRelevesPourPaies) : semaine civile lundi-dimanche,
+      // heures HORS pause, releves refuses exclus ; 40e a 47e heure +25 %, au-dela +50 %.
+      // Total du mois = semaines dont le DIMANCHE tombe dans le mois (rattachement de la paie).
+      var _hsRelsPe = useState([]);
+      var hsRelsPe = _hsRelsPe[0]; var setHsRelsPe = _hsRelsPe[1];
+      var hsDebPe = (function() { var dD = new Date(moisDebPe + "T00:00:00"); dD.setDate(dD.getDate() - ((dD.getDay() + 6) % 7)); return localISODate(dD); })();
+      var hsFinPe = (function() { var dF = new Date(moisFinPe + "T00:00:00"); dF.setDate(dF.getDate() + ((7 - dF.getDay()) % 7)); return localISODate(dF); })();
+      useEffect(function() {
+        var cancelled = false;
+        fetchAllRows(function() { return supabase.from("releves_heures")
+          .select("id,personnel_id,date_releve,absence_type,total_minutes,pause_dejeuner,statut")
+          .gte("date_releve", hsDebPe).lte("date_releve", hsFinPe).order("id"); })
+          .then(function(res) {
+            if (cancelled) return;
+            if (res.error) { console.warn("[planning-heures-sup]", res.error.message); return; }
+            setHsRelsPe((res.data || []).filter(function(r) { return String(r.statut || "") !== "refuse" && !estAbsenceReleve(r); }));
+          });
+        return function() { cancelled = true; };
+      }, [hsDebPe, hsFinPe, delegTickPe]);
+      var hsParEmpJourPe = {}; // empId -> { "AAAA-MM-JJ": { hs, h50, hJour, hSemaine } }
+      var hsMoisPe = {};       // empId -> { total, h50 }
+      (function() {
+        var versEmp = {};
+        (personnel || []).forEach(function(p) { if (p && p.id != null) versEmp[String(p.id)] = p.id; });
+        (personnel || []).forEach(function(p) { if (p && p.code && p.id != null) versEmp[String(_strToBigintPe(p.code))] = p.id; });
+        (personnel || []).forEach(function(p) { if (p && !p.code && p.id != null) versEmp[String(_strToBigintPe("u" + p.id))] = p.id; });
+        var hParEmpJour = {};
+        (hsRelsPe || []).forEach(function(r) {
+          var empId = versEmp[String(r.personnel_id)];
+          if (empId == null) return;
+          var ds = String(r.date_releve || "").substring(0, 10);
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(ds)) return;
+          var hJ = Math.max(0, ((parseInt(r.total_minutes) || 0) - paiesHhmmToMin(r.pause_dejeuner)) / 60);
+          if (!hParEmpJour[empId]) hParEmpJour[empId] = {};
+          hParEmpJour[empId][ds] = (hParEmpJour[empId][ds] || 0) + hJ;
+        });
+        Object.keys(hParEmpJour).forEach(function(empId) {
+          var parSemaine = {};
+          Object.keys(hParEmpJour[empId]).sort().forEach(function(ds) {
+            var dJ = new Date(ds + "T00:00:00");
+            dJ.setDate(dJ.getDate() + ((7 - dJ.getDay()) % 7)); // dimanche de la semaine
+            var dim = localISODate(dJ);
+            if (!parSemaine[dim]) parSemaine[dim] = [];
+            parSemaine[dim].push(ds);
+          });
+          Object.keys(parSemaine).forEach(function(dim) {
+            var cum = 0, jours = parSemaine[dim];
+            var tot = jours.reduce(function(a, ds) { return a + hParEmpJour[empId][ds]; }, 0);
+            jours.forEach(function(ds) {
+              var hJ = hParEmpJour[empId][ds], avant = cum; cum += hJ;
+              var hs = Math.max(0, cum - Math.max(39, avant));
+              var h50 = Math.max(0, cum - Math.max(47, avant));
+              if (hs <= 0.001) return;
+              if (!hsParEmpJourPe[empId]) hsParEmpJourPe[empId] = {};
+              hsParEmpJourPe[empId][ds] = { hs: hs, h50: h50, hJour: hJ, hSemaine: tot };
+              if (dim >= moisDebPe && dim <= moisFinPe) {
+                if (!hsMoisPe[empId]) hsMoisPe[empId] = { total: 0, h50: 0 };
+                hsMoisPe[empId].total += hs; hsMoisPe[empId].h50 += h50;
+              }
+            });
+          });
+        });
+      })();
       function fmtHeuresPe(hD) {
         var mn = Math.round((hD || 0) * 60);
         var rest = mn % 60;
@@ -25296,6 +25360,11 @@
                           style: { fontSize: 10, fontWeight: 700, color: tropE ? "#fecaca" : "#ddd6fe", background: tropE ? "rgba(185,28,28,0.35)" : "rgba(124,58,237,0.30)", border: "1px solid " + (tropE ? "rgba(248,113,113,0.6)" : "rgba(167,139,250,0.55)"), borderRadius: 6, padding: "1px 6px" }
                         }, "Deleg. " + fmtHeuresPe(tE) + (qE > 0 ? "/" + qE + "h" : ""));
                       })() : null,
+                      // Heures sup du mois (releves d'heures, semaines rattachees au mois comme la paie)
+                      hsMoisPe[emp.id] ? h("span", {
+                        title: "Heures sup du mois : " + fmtHeuresPe(hsMoisPe[emp.id].total) + (hsMoisPe[emp.id].h50 > 0.001 ? " dont " + fmtHeuresPe(hsMoisPe[emp.id].h50) + " a +50 %" : " a +25 %") + " (releves d'heures, semaines dont le dimanche tombe dans le mois - comme la paie)",
+                        style: { fontSize: 10, fontWeight: 800, color: "#ffffff", background: "#ea580c", border: "1px solid rgba(254,215,170,0.7)", borderRadius: 6, padding: "1px 6px" }
+                      }, "HS " + fmtHeuresPe(hsMoisPe[emp.id].total)) : null,
                       // Conges payes disponibles (solde Cortex-Paies - conges poses depuis)
                       soldesCpPe ? (function() {
                         var sC = soldeCpParEmpPe[emp.id];
@@ -25440,6 +25509,14 @@
                       }
                     }
 
+                    // ── Heures sup tombees ce jour (bulle orange ; rouge si +50 %) ──
+                    var hsJourPe = hsParEmpJourPe[emp.id] ? hsParEmpJourPe[emp.id][dateStr] : null;
+                    if (hsJourPe) {
+                      tip = (tip ? tip + " - " : "") + "Heures sup ce jour : +" + fmtHeuresPe(hsJourPe.hs)
+                        + (hsJourPe.h50 > 0.001 ? " dont " + fmtHeuresPe(hsJourPe.h50) + " a +50 %" : " a +25 %")
+                        + " (releve du jour " + fmtHeuresPe(hsJourPe.hJour) + ", semaine " + fmtHeuresPe(hsJourPe.hSemaine) + " pour 39h)";
+                    }
+
                     return h("td", {
                       key: d,
                       onMouseDown: function(e) {
@@ -25456,7 +25533,8 @@
                       h("div", { style: cellStyle, title: tip },
                         contenu,
                         enConflit ? h("span", { style: { position: "absolute", top: -4, right: -3, width: 12, height: 12, borderRadius: "50%", background: "#f59e0b", color: "#111827", fontSize: 9, fontWeight: 900, display: "flex", alignItems: "center", justifyContent: "center", lineHeight: 1 } }, "!") : null,
-                        badgeDelegPe ? h("span", { style: { position: "absolute", bottom: -4, right: -3, width: 12, height: 12, borderRadius: "50%", background: "#7c3aed", border: "1px solid #ddd6fe", color: "white", fontSize: 8, fontWeight: 900, display: "flex", alignItems: "center", justifyContent: "center", lineHeight: 1 } }, "D") : null
+                        badgeDelegPe ? h("span", { style: { position: "absolute", bottom: -4, right: -3, width: 12, height: 12, borderRadius: "50%", background: "#7c3aed", border: "1px solid #ddd6fe", color: "white", fontSize: 8, fontWeight: 900, display: "flex", alignItems: "center", justifyContent: "center", lineHeight: 1 } }, "D") : null,
+                        hsJourPe ? h("span", { style: { position: "absolute", top: -6, left: -5, minWidth: 14, height: 13, padding: "0 3px", borderRadius: 7, background: hsJourPe.h50 > 0.001 ? "#dc2626" : "#ea580c", border: "1px solid " + (hsJourPe.h50 > 0.001 ? "#fecaca" : "#fed7aa"), color: "white", fontSize: 8, fontWeight: 900, display: "flex", alignItems: "center", justifyContent: "center", lineHeight: 1, whiteSpace: "nowrap", boxShadow: "0 1px 3px rgba(0,0,0,0.4)", zIndex: 2, pointerEvents: "none" } }, "+" + fmtHeuresPe(hsJourPe.hs)) : null
                       )
                     );
                   })
